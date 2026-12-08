@@ -111,8 +111,13 @@ fun App(mode: ThemeMode, onMode: (ThemeMode) -> Unit) {
             popEnterTransition = { slideInHorizontally(tween(POP_MS, easing = Decelerate)) { -it / 8 } + fadeIn(tween(100)) },
             popExitTransition = { slideOutHorizontally(tween(POP_MS, easing = Accelerate)) { it / 4 } + fadeOut(tween(100)) },
         ) {
-            composable(Tab.Home.route) { Placeholder("Running apps", "Apps you run on hidden displays will show here.") }
-            composable(Tab.Apps.route) { Placeholder("Apps", "Launch an app, or start one from Quick launch.") }
+            composable(Tab.Home.route) { HomeScreen() }
+            composable(Tab.Apps.route) { AppsScreen(onPick = { nav.navigate("launch/$it") }) }
+            composable("launch/{pkg}") { e ->
+                LaunchScreen(e.arguments?.getString("pkg") ?: "", onBack = { nav.popBackStack() }, onLaunched = {
+                    nav.navigate(Tab.Home.route) { popUpTo(nav.graph.findStartDestination().id) { saveState = true }; launchSingleTop = true; restoreState = true }
+                })
+            }
             composable(Tab.Settings.route) { SettingsScreen(mode, onOpenAppearance = { nav.navigate(APPEARANCE) }) }
             composable(APPEARANCE) { AppearanceScreen(mode, onMode, onBack = { nav.popBackStack() }) }
         }
