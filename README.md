@@ -2,7 +2,7 @@
 
 <img src="docs/icon.png" alt="PocketScreen" width="96" height="96">
 
-# PocketScreen 2 (Alpha)
+# PocketScreen (Alpha)
 
 **A Jetpack Compose rewrite of [PocketScreen](https://github.com/AlreadyNoob/pocketscreen).**
 

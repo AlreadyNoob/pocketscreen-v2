@@ -1,5 +1,11 @@
 package io.github.alreadynoob.pocketscreen.ui
 
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -50,6 +56,13 @@ private enum class Tab(val route: String, val label: String, val icon: ImageVect
     Settings("settings", "Settings", Icons.Default.Settings),
 }
 
+// Material's "emphasized" curves: quick to start, soft landing. Short durations keep it feeling snappy.
+private val Decelerate = CubicBezierEasing(0.05f, 0.7f, 0.1f, 1f)
+private val Accelerate = CubicBezierEasing(0.3f, 0f, 0.8f, 0.15f)
+private const val PUSH_MS = 240
+private const val POP_MS = 200
+private val tabRoutes = Tab.entries.map { it.route }.toSet()
+
 private const val APPEARANCE = "settings/appearance"
 
 /**
@@ -83,7 +96,21 @@ fun App(mode: ThemeMode, onMode: (ThemeMode) -> Unit) {
             }
         },
     ) { pad ->
-        NavHost(nav, startDestination = Tab.Home.route, modifier = Modifier.padding(pad)) {
+        NavHost(
+            nav, startDestination = Tab.Home.route, modifier = Modifier.padding(pad),
+            // Between the three tabs: a quick cross-fade. Into a deeper screen: it slides in from the side and
+            // the old one shifts away, then the same in reverse on back. No slow fades.
+            enterTransition = {
+                if (initialState.destination.route in tabRoutes && targetState.destination.route in tabRoutes) fadeIn(tween(120))
+                else slideInHorizontally(tween(PUSH_MS, easing = Decelerate)) { it / 4 } + fadeIn(tween(100))
+            },
+            exitTransition = {
+                if (initialState.destination.route in tabRoutes && targetState.destination.route in tabRoutes) fadeOut(tween(70))
+                else slideOutHorizontally(tween(PUSH_MS, easing = Accelerate)) { -it / 8 } + fadeOut(tween(100))
+            },
+            popEnterTransition = { slideInHorizontally(tween(POP_MS, easing = Decelerate)) { -it / 8 } + fadeIn(tween(100)) },
+            popExitTransition = { slideOutHorizontally(tween(POP_MS, easing = Accelerate)) { it / 4 } + fadeOut(tween(100)) },
+        ) {
             composable(Tab.Home.route) { Placeholder("Running apps", "Apps you run on hidden displays will show here.") }
             composable(Tab.Apps.route) { Placeholder("Apps", "Launch an app, or start one from Quick launch.") }
             composable(Tab.Settings.route) { SettingsScreen(mode, onOpenAppearance = { nav.navigate(APPEARANCE) }) }
