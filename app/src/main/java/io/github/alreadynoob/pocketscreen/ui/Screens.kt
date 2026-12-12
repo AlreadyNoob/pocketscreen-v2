@@ -1,5 +1,6 @@
 package io.github.alreadynoob.pocketscreen.ui
 
+import android.content.Intent
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -52,6 +53,7 @@ import androidx.compose.ui.unit.dp
 import io.github.alreadynoob.pocketscreen.Apps
 import io.github.alreadynoob.pocketscreen.Launcher
 import io.github.alreadynoob.pocketscreen.Vd
+import io.github.alreadynoob.pocketscreen.ViewerActivity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -71,6 +73,7 @@ private fun AppIcon(pkg: String, size: Int = 48) {
 @Composable
 fun HomeScreen() {
     val ctx = LocalContext.current.applicationContext
+    val act = LocalContext.current
     var bump by remember { mutableIntStateOf(0) }
     val status by rememberStatus(bump)
     val scope = rememberCoroutineScope()
@@ -101,6 +104,11 @@ fun HomeScreen() {
                             }
                         }
                         Spacer(Modifier.height(12.dp))
+                        Button(onClick = {
+                            act.startActivity(Intent(act, ViewerActivity::class.java)
+                                .putExtra(ViewerActivity.EXTRA_DISPLAY, r.disp.id).putExtra(ViewerActivity.EXTRA_PKG, r.pkg))
+                        }, modifier = Modifier.fillMaxWidth()) { Text("Open") }
+                        Spacer(Modifier.height(8.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             FilledTonalButton(onClick = {
                                 scope.launch { withContext(Dispatchers.IO) { Vd.setMuted(ctx, r.pkg, !r.muted) }; bump++ }
