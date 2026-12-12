@@ -1,8 +1,11 @@
 package io.github.alreadynoob.pocketscreen
 
-import android.app.Activity
+import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.graphics.Color
+import android.graphics.PixelFormat
+import android.graphics.Rect
+import android.graphics.drawable.ColorDrawable
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -11,126 +14,200 @@ import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.SurfaceHolder
-import android.view.SurfaceView
 import android.view.View
+import android.view.WindowInsets
+import android.view.WindowInsetsController
 import android.view.WindowManager
+import android.view.inputmethod.InputMethodManager
 import android.widget.FrameLayout
 import android.widget.LinearLayout
-import android.widget.TextView
+import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
+import androidx.compose.ui.platform.ComposeView
 import androidx.core.view.ViewCompat
-import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.WindowInsetsControllerCompat
+import io.github.alreadynoob.pocketscreen.ui.PocketTheme
+import io.github.alreadynoob.pocketscreen.ui.ViewerActs
+import io.github.alreadynoob.pocketscreen.ui.ViewerBar
+import io.github.alreadynoob.pocketscreen.ui.ViewerFloating
+import io.github.alreadynoob.pocketscreen.ui.ViewerState
 
 /**
- * Shows a hidden display and sends your touches to it. A plain view (a SurfaceView cannot live inside Compose
- * without extra layers, and touches must reach the display as they happen), with a slim bar on top.
+ * Live view of one hidden display (pass its id as the "display" extra). Touches go to the display, the phone's
+ * keyboard (or a physical one) types straight into the focused app. The display itself is a plain SurfaceView, since
+ * touches must reach it as they happen; the bar and the floating controls around it are Compose.
  */
-class ViewerActivity : Activity(), SurfaceHolder.Callback {
+class ViewerActivity : ComponentActivity(), SurfaceHolder.Callback, InputSink {
     companion object {
         const val EXTRA_DISPLAY = "display"
         const val EXTRA_PKG = "pkg"
     }
 
-    private var displayId = -1
-    private var dw = 1
-    private var dh = 1
-    @Volatile private var rot = 0
+    private val st = ViewerState()
+    private lateinit var sv: InputSurfaceView
     private lateinit var box: FrameLayout
-    private lateinit var sv: SurfaceView
+    private lateinit var rootView: View
+    private lateinit var barView: View
+    private var displayId = -1
+    private var dw = 720
+    private var dh = 1280
+    private var landscape = false
+    @Volatile private var rot = 0
+    private var pkgOnDisplay: String? = null
+    private var suppressKb = false
+    private var backControls = true
+    private var lastBack = 0L
+    private var kbVisible = false
+    private var startedHidden = false
+    private var kbToggledByUser = false
+    private var fsDecided = false
+    private var lastTouchHint = 0L
+    private var edgeTracking = false
+    private var edgeFired = false
+    private var edgeStartX = 0f
+    private var edgeStartY = 0f
+    private var edgeFromLeft = false
     private val ui = Handler(Looper.getMainLooper())
-    private var alive = true
-
-    /** The display's rotation changes when the app turns; touches have to be mapped through it. */
-    private val rotationPoll = object : Runnable {
-        override fun run() {
-            if (!alive) return
-            Thread { try { Vd.service?.rotation(displayId)?.let { if (it in 0..3) rot = it } } catch (_: Throwable) {} }.start()
-            ui.postDelayed(this, 700)
-        }
-    }
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density + 0.5f).toInt()
+    private fun toast(s: String, long: Boolean = false) = Toast.makeText(this, s, if (long) Toast.LENGTH_LONG else Toast.LENGTH_SHORT).show()
+
+    private val poll = object : Runnable {
+        override fun run() {
+            Thread {
+                Vd.refreshInfo()
+                val gone = Vd.display(displayId) == null
+                val r = try { Vd.service?.rotation(displayId) ?: 0 } catch (_: Throwable) { 0 }
+                ui.post {
+                    if (gone) { leave(); return@post }
+                    rot = r
+                    val pk = pkgOnDisplay
+                    if (pk != null) st.muted = Vd.isMuted(this@ViewerActivity, pk)
+                    val t0 = if (pk != null) Vd.sessionStart(this@ViewerActivity, pk) else null
+                    val running = if (t0 != null) {
+                        val m = ((System.currentTimeMillis() - t0) / 60000L).coerceAtLeast(0)
+                        "Running " + (if (m >= 60) "${m / 60}h ${m % 60}m" else "${m}m")
+                    } else ""
+                    val shape = (if (landscape) "Landscape" else "Portrait") + " ${dw}×${dh}" + (if (rot != 0) " (rotated ${rot * 90}°)" else "")
+                    if (st.running != running) st.running = running
+                    if (st.shape != shape) st.shape = shape
+                    val err = Vd.inputError.isNotEmpty()
+                    if (st.inputError != err) st.inputError = err
+                }
+            }.start()
+            ui.postDelayed(this, 1000)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         displayId = intent.getIntExtra(EXTRA_DISPLAY, -1)
-        val d = Vd.displays.firstOrNull { it.id == displayId }
-        if (d == null) { finish(); return }
+        st.fullscreen = savedInstanceState?.getBoolean("fs") ?: false
+        fsDecided = savedInstanceState != null
+        val d = Vd.display(displayId)
+        if (Vd.service == null || d == null) {
+            toast("That hidden display is gone.", long = true)
+            finish()
+            return
+        }
         dw = d.w
         dh = d.h
-        val pkg = intent.getStringExtra(EXTRA_PKG).orEmpty()
-        requestedOrientation = if (dw > dh) ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE else ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-        WindowCompat.setDecorFitsSystemWindows(window, false)
+        landscape = d.landscape
+        st.title = intent.getStringExtra(EXTRA_PKG)?.let { Apps.label(applicationContext, it) } ?: "Display #$displayId"
+
+        // Match the phone's orientation to the display so it fills the screen.
+        val lockRot = AppSettings.lockRotation(this)
+        requestedOrientation = if (landscape) (if (lockRot) ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE else ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE)
+        else (if (lockRot) ActivityInfo.SCREEN_ORIENTATION_PORTRAIT else ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if (Build.VERSION.SDK_INT >= 28) {
             val lp = window.attributes
             lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             window.attributes = lp
         }
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        window.setBackgroundDrawable(ColorDrawable(Color.BLACK))
+        // A translucent window lets the display view punch its own hole in the same frame it draws, so the overlays
+        // move with no stale dark rectangles behind them.
+        window.setFormat(PixelFormat.TRANSLUCENT)
 
-        fun pill(label: String, onClick: () -> Unit) = TextView(this).apply {
-            text = label
-            setTextColor(Color.WHITE)
-            textSize = 15f
-            gravity = Gravity.CENTER
-            setPadding(dp(16), 0, dp(16), 0)
-            setOnClickListener { onClick() }
+        backControls = AppSettings.backGesture(this)
+        // Back gestures go to the app on the display (or are swallowed if turned off in Settings).
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() { sendBack() }
+        })
+
+        val root = LinearLayout(this)
+        root.orientation = LinearLayout.VERTICAL
+        root.setBackgroundColor(Color.BLACK)
+        rootView = root
+        // The keyboard takes its space off the bottom of the viewer, and the whole display is scaled down to fit in
+        // what is left above it (see fit()).
+        ViewCompat.setOnApplyWindowInsetsListener(root) { v, ins ->
+            val ime = ins.getInsets(WindowInsetsCompat.Type.ime())
+            val cut = ins.getInsets(WindowInsetsCompat.Type.displayCutout() or WindowInsetsCompat.Type.systemBars())
+            val visible = ins.isVisible(WindowInsetsCompat.Type.ime())
+            st.cutLeft = ins.displayCutout?.safeInsetLeft ?: 0
+            st.cutRight = ins.displayCutout?.safeInsetRight ?: 0
+            if (st.fullscreen) v.setPadding(0, 0, 0, ime.bottom)
+            else v.setPadding(cut.left, cut.top, cut.right, maxOf(cut.bottom, ime.bottom))
+            val was = kbVisible
+            kbVisible = visible
+            // Only on the shown -> hidden change, so a keyboard that is still opening isn't cancelled.
+            if (was && !visible && ::sv.isInitialized && suppressKb) setEditor(false)
+            st.kbOn = visible
+            WindowInsetsCompat.CONSUMED
         }
-        val title = TextView(this).apply {
-            text = if (pkg.isEmpty()) "Display #$displayId" else Apps.label(applicationContext, pkg)
-            setTextColor(Color.WHITE)
-            textSize = 16f
-            gravity = Gravity.CENTER
-            maxLines = 1
-        }
-        val bar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setBackgroundColor(Color.rgb(24, 24, 24))
-            addView(pill("✕  Close") { finish() }, LinearLayout.LayoutParams(-2, -1))
-            addView(title, LinearLayout.LayoutParams(0, -1, 1f))
-            addView(pill("◀  Back") { try { Vd.service?.key(displayId, KeyEvent.KEYCODE_BACK, 0) } catch (_: Throwable) {} }, LinearLayout.LayoutParams(-2, -1))
-        }
-        sv = SurfaceView(this).apply {
-            holder.addCallback(this@ViewerActivity)
-            setOnTouchListener { v, e -> onDisplayTouch(v, e) }
-        }
+
+        val acts = ViewerActs(
+            back = { leave() },
+            fullscreen = { on -> fsDecided = true; setFullscreen(on) },
+            keyboard = { toggleKeyboard() },
+            mute = { toggleMute() },
+            touch = { toggleTouch() },
+            lock = { toggleLock() },
+        )
+        val bar = ComposeView(this)
+        bar.setContent { PocketTheme(Prefs.themeMode(this)) { ViewerBar(st, acts) } }
+        barView = bar
+        root.addView(bar, LinearLayout.LayoutParams(-1, -2))
+
         box = FrameLayout(this)
+        sv = InputSurfaceView(this)
+        sv.setWillNotDraw(false)
+        sv.sink = this
+        suppressKb = AppSettings.suppressKeyboard(this)
+        if (suppressKb) sv.editorAllowed = false
         box.addView(sv, FrameLayout.LayoutParams(1, 1, Gravity.CENTER))
+        val overlay = ComposeView(this)
+        overlay.setContent { PocketTheme(Prefs.themeMode(this)) { ViewerFloating(st, acts) } }
+        box.addView(overlay, FrameLayout.LayoutParams(-1, -1))
+        root.addView(box, LinearLayout.LayoutParams(-1, 0, 1f))
         box.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> fit() }
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.BLACK)
-            addView(bar, LinearLayout.LayoutParams(-1, dp(48)))
-            addView(box, LinearLayout.LayoutParams(-1, 0, 1f))
-        }
-        // Keep clear of a camera cutout.
-        ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
-            val c = insets.getInsets(WindowInsetsCompat.Type.displayCutout() or WindowInsetsCompat.Type.systemBars())
-            v.setPadding(c.left, c.top, c.right, c.bottom)
-            insets
-        }
+        window.decorView.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> updateGestureExclusion() }
+
+        sv.holder.setFixedSize(dw, dh)
+        sv.holder.addCallback(this)
+        sv.setOnTouchListener { v, e -> onDisplayTouch(v, e) }
+
         setContentView(root)
-        ui.post(rotationPoll)
+        setFullscreen(st.fullscreen)
+        immersive()
+        sv.requestFocus()
+        loadApp()
     }
 
-    /** The picture keeps the display's shape: it is scaled to fit the space and centered. */
-    private fun fit() {
-        val cw = box.width
-        val ch = box.height
-        if (cw <= 0 || ch <= 0) return
-        val sc = minOf(cw.toFloat() / dw, ch.toFloat() / dh)
-        val nw = (dw * sc).toInt()
-        val nh = (dh * sc).toInt()
-        val lp = sv.layoutParams
-        if (lp.width != nw || lp.height != nh) {
-            lp.width = nw
-            lp.height = nh
-            sv.layoutParams = lp
-        }
-    }
+    // ---- touch ----
 
     private fun onDisplayTouch(v: View, e: MotionEvent): Boolean {
+        // View-only: touches are swallowed, with a short reminder now and then so it doesn't look broken.
+        if (!st.touch) {
+            if (e.actionMasked == MotionEvent.ACTION_DOWN) {
+                val now = System.currentTimeMillis()
+                if (now - lastTouchHint > 4000L) { lastTouchHint = now; toast("Touch input is off") }
+            }
+            return true
+        }
         val masked = e.actionMasked
         val action = when (masked) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE, MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL,
@@ -154,8 +231,8 @@ class ViewerActivity : Activity(), SurfaceHolder.Callback {
                 else -> { xs[i] = bx; ys[i] = by }
             }
         }
-        // Android normally hands a view its touches once per frame, a frame late. Ask for them as they happen,
-        // which is what makes a drag follow the finger closely.
+        // Android normally hands a view its touches once per frame, a frame late. Ask for them as they happen: that
+        // is what makes a drag follow the finger closely.
         if (masked == MotionEvent.ACTION_DOWN) v.requestUnbufferedDispatch(e)
         try {
             Vd.service?.touchPointersAt(displayId, action, e.actionIndex, e.downTime, e.eventTime, ids, xs, ys)
@@ -163,33 +240,312 @@ class ViewerActivity : Activity(), SurfaceHolder.Callback {
         return true
     }
 
-    override fun onWindowFocusChanged(hasFocus: Boolean) {
-        super.onWindowFocusChanged(hasFocus)
-        if (hasFocus) {
-            val c = WindowInsetsControllerCompat(window, window.decorView)
-            c.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-            c.hide(WindowInsetsCompat.Type.systemBars())
+    // ---- keyboard ----
+
+    override fun text(s: String) {
+        try { Vd.service?.typeText(displayId, s) } catch (_: Throwable) {}
+    }
+
+    override fun key(action: Int, code: Int, meta: Int) {
+        try { Vd.service?.keyEvent(displayId, action, code, meta) } catch (_: Throwable) {}
+    }
+
+    /** With "suppress keyboard" on, the surface only counts as a text field while the user has the keyboard open. */
+    private fun setEditor(on: Boolean) {
+        if (!suppressKb || sv.editorAllowed == on) return
+        sv.editorAllowed = on
+        getSystemService(InputMethodManager::class.java).restartInput(sv)
+    }
+
+    /** Whether the keyboard is on screen right now, asked of the window itself: the remembered value can be stale. */
+    private fun keyboardShowing(): Boolean {
+        if (Build.VERSION.SDK_INT >= 30) {
+            val ins = rootView.rootWindowInsets
+            if (ins != null) return ins.isVisible(WindowInsets.Type.ime())
+        }
+        return kbVisible
+    }
+
+    private fun toggleKeyboard() {
+        kbToggledByUser = true
+        val imm = getSystemService(InputMethodManager::class.java)
+        val showing = keyboardShowing()
+        if (showing) {
+            imm.hideSoftInputFromWindow(sv.windowToken, 0)
+            setEditor(false)
+            if (Build.VERSION.SDK_INT < 30) { kbVisible = false; st.kbOn = false }
+        } else {
+            showKeyboard(imm, 0)
+            if (Build.VERSION.SDK_INT < 30) { kbVisible = true; st.kbOn = true }
         }
     }
 
+    /**
+     * The keyboard only attaches to a view that was already a text editor when it took focus. The display is usually
+     * focused before the button is tapped (any touch on it focuses it), so the focus is given up and taken back first,
+     * and Android gets a moment to register that before the keyboard is asked for. If it still refuses, it is asked
+     * again a moment later.
+     */
+    private fun showKeyboard(imm: InputMethodManager, attempt: Int) {
+        if (attempt == 0) {
+            setEditor(true)
+            if (sv.hasFocus()) sv.clearFocus()
+        }
+        sv.requestFocus()
+        imm.restartInput(sv)
+        ui.post {
+            val ok = imm.showSoftInput(sv, 0)
+            if (Build.VERSION.SDK_INT >= 30) window.insetsController?.show(WindowInsets.Type.ime())
+            if (!ok && attempt < 2) ui.postDelayed({ if (!keyboardShowing()) showKeyboard(imm, attempt + 1) }, 150)
+        }
+    }
+
+    private fun hideKeyboard() {
+        getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(sv.windowToken, 0)
+        if (Build.VERSION.SDK_INT >= 30) window.insetsController?.hide(WindowInsets.Type.ime())
+    }
+
+    // ---- leaving: only via the arrow ----
+
+    private fun leave() {
+        startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP))
+        finish()
+    }
+
+    /** Back never closes the viewer; it is sent to the app on the display, or ignored if turned off. */
+    private fun sendBack() {
+        if (!backControls) return
+        val now = android.os.SystemClock.uptimeMillis()
+        if (now - lastBack < 200) return // the same gesture can arrive through two paths
+        lastBack = now
+        try { Vd.service?.key(displayId, KeyEvent.KEYCODE_BACK, 0) } catch (_: Throwable) {}
+    }
+
+    /**
+     * Back from a swipe that starts at the left or right screen edge. The edges are excluded from the system gestures,
+     * so Android never sees this swipe and has no reason to reveal the bars; the app gets the touches and recognises
+     * the swipe itself. Nothing is swallowed up front: the touches still reach the display until the swipe turns out
+     * to be a back swipe, at which point the display's touch is cancelled and Back is sent.
+     */
+    override fun dispatchTouchEvent(e: MotionEvent): Boolean {
+        if (!backControls) return super.dispatchTouchEvent(e)
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                val w = resources.displayMetrics.widthPixels
+                val zone = dp(32)
+                edgeFired = false
+                edgeTracking = (e.rawX <= zone || e.rawX >= w - zone) && !onFloating(e.rawX, e.rawY)
+                edgeFromLeft = e.rawX <= zone
+                edgeStartX = e.rawX
+                edgeStartY = e.rawY
+            }
+            MotionEvent.ACTION_MOVE -> if (edgeTracking && !edgeFired && e.pointerCount == 1) {
+                val dx = if (edgeFromLeft) e.rawX - edgeStartX else edgeStartX - e.rawX
+                val dy = Math.abs(e.rawY - edgeStartY)
+                if (dx > dp(40) && dx > dy) {
+                    edgeFired = true
+                    val cancel = MotionEvent.obtain(e)
+                    cancel.action = MotionEvent.ACTION_CANCEL
+                    super.dispatchTouchEvent(cancel)
+                    cancel.recycle()
+                    sendBack()
+                }
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> edgeTracking = false
+        }
+        val swallow = edgeFired
+        if (e.actionMasked == MotionEvent.ACTION_UP || e.actionMasked == MotionEvent.ACTION_CANCEL) {
+            edgeTracking = false
+            edgeFired = false
+        }
+        return if (swallow) true else super.dispatchTouchEvent(e)
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.keyCode == KeyEvent.KEYCODE_BACK) {
+            if (event.action == KeyEvent.ACTION_UP) sendBack()
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    /** True when a touch lands on the floating buttons, so a swipe that starts on them is not taken for Back. */
+    private fun onFloating(x: Float, y: Float): Boolean {
+        if (!st.fullscreen) return false
+        val r = Rect(st.floatLeft, st.floatTop, st.floatRight, st.floatBottom)
+        if (r.isEmpty) return false
+        r.inset(-dp(12), -dp(12))
+        return r.contains(x.toInt(), y.toInt())
+    }
+
+    // ---- full screen + edge gestures ----
+
+    private fun immersive() {
+        if (Build.VERSION.SDK_INT >= 30) {
+            window.setDecorFitsSystemWindows(false)
+            val c = window.insetsController
+            if (c != null) {
+                c.hide(WindowInsets.Type.systemBars())
+                c.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
+                View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                View.SYSTEM_UI_FLAG_LAYOUT_STABLE or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            immersive()
+            if (!startedHidden) {
+                // The display is a text editor so typing works, which makes Android want to pop the keyboard up when
+                // the viewer opens. Keep it closed until the keyboard button is tapped.
+                startedHidden = true
+                hideKeyboard()
+                ui.postDelayed({ if (!kbToggledByUser) hideKeyboard() }, 250)
+            }
+        }
+    }
+
+    /**
+     * Excludes the full height of both side edges of the window from the system gestures. While the system bars are
+     * hidden (sticky immersive) Android lifts its usual 200dp-per-edge cap, so the system back swipe never starts
+     * here and has nothing to reveal the bars with. The bottom home zone cannot be excluded; swiping up from it is the
+     * one way to bring the bars back.
+     */
+    private fun updateGestureExclusion() {
+        if (Build.VERSION.SDK_INT < 29) return
+        val v = window.decorView
+        val w = v.width
+        val h = v.height
+        if (w <= 0 || h <= 0) return
+        val edge = dp(48)
+        v.systemGestureExclusionRects = listOf(Rect(0, 0, edge, h), Rect(w - edge, 0, w, h))
+    }
+
+    // ---- lifecycle ----
+
     override fun onResume() {
         super.onResume()
-        val h = sv.holder
-        if (h.surface?.isValid == true) surfaceCreated(h)
+        ui.post(poll)
+        // Coming back after a long time away: attach the surface again if it is already valid (the SurfaceView may
+        // not be recreated), and reconnect the service if the system dropped it.
+        if (::sv.isInitialized) {
+            if (Vd.service == null) Vd.connect(this)
+            val h = sv.holder
+            if (h.surface?.isValid == true) surfaceCreated(h)
+        }
+    }
+
+    override fun onSaveInstanceState(out: Bundle) {
+        super.onSaveInstanceState(out)
+        out.putBoolean("fs", st.fullscreen)
+    }
+
+    override fun onPause() {
+        ui.removeCallbacks(poll)
+        super.onPause()
     }
 
     override fun onDestroy() {
-        alive = false
         ui.removeCallbacksAndMessages(null)
         super.onDestroy()
     }
 
+    private fun loadApp() {
+        val id = displayId
+        Thread {
+            val pkg = intent.getStringExtra(EXTRA_PKG) ?: Vd.tasks(id).firstOrNull()?.second
+            if (pkg != null) ui.post { st.title = Apps.label(applicationContext, pkg); applyPerApp(pkg) }
+        }.start()
+    }
+
+    private fun applyPerApp(pkg: String) {
+        pkgOnDisplay = pkg
+        st.muted = Vd.isMuted(this, pkg)
+        st.touch = AppSettings.touchInput(this, pkg)
+        if (!fsDecided) {
+            fsDecided = true
+            if (AppSettings.fullscreen(this, pkg)) setFullscreen(true)
+        }
+        backControls = AppSettings.effectiveBackGesture(this, pkg)
+        suppressKb = AppSettings.effectiveSuppressKeyboard(this, pkg)
+        if (::sv.isInitialized) sv.editorAllowed = !suppressKb || kbVisible
+    }
+
+    // ---- the buttons ----
+
+    private fun toggleLock() {
+        st.locked = !st.locked
+        AppSettings.setUiLocked(this, st.locked)
+        toast(if (st.locked) "Floating buttons locked in place" else "Floating buttons unlocked")
+    }
+
+    /** Turns touch input on or off for this app. It is the same switch as the app's Touch input setting. */
+    private fun toggleTouch() {
+        val pk = pkgOnDisplay ?: return toast("App not detected on this display yet")
+        val want = !st.touch
+        AppSettings.setTouchInput(this, pk, want)
+        st.touch = want
+        toast(if (want) "Touch input on" else "Touch input off: the display is view-only")
+    }
+
+    private fun toggleMute() {
+        val pk = pkgOnDisplay ?: return toast("App not detected on this display yet")
+        val want = !st.muted
+        st.muted = want
+        val app = applicationContext
+        Thread { Vd.setMuted(app, pk, want) }.start()
+    }
+
+    /** Full screen: the display fills the window and a floating bubble opens the controls. */
+    private fun setFullscreen(on: Boolean) {
+        st.fullscreen = on
+        barView.visibility = if (on) View.GONE else View.VISIBLE
+        st.panelOpen = false
+        rootView.requestApplyInsets()
+        if (on) {
+            val c = getSharedPreferences("hints", MODE_PRIVATE)
+            if (!c.getBoolean("fs_hint", false)) {
+                c.edit().putBoolean("fs_hint", true).apply()
+                toast("Tap the bubble for the controls and to leave full screen.", long = true)
+            }
+        }
+    }
+
+    // ---- the picture ----
+
+    /** The picture keeps the display's shape: it is scaled to fit the space and centered. */
+    private fun fit() {
+        val cw = box.width
+        val ch = box.height
+        if (cw <= 0 || ch <= 0) return
+        val sc = minOf(cw.toFloat() / dw, ch.toFloat() / dh)
+        val nw = (dw * sc).toInt()
+        val nh = (dh * sc).toInt()
+        val lp = sv.layoutParams
+        if (lp.width != nw || lp.height != nh) {
+            lp.width = nw
+            lp.height = nh
+            sv.layoutParams = lp
+        }
+    }
+
     override fun surfaceCreated(holder: SurfaceHolder) {
+        // Without this the phone's screen can drop to a lower rate while it shows the viewer, which would hide the
+        // display's higher refresh rate.
         requestPanelRate(holder)
         try {
             val r = Vd.service?.setSurface(displayId, holder.surface)
-            if (r != null && r != "OK") Debug.write("viewer: setSurface: $r")
-        } catch (t: Throwable) { Debug.write("viewer: setSurface: $t") }
+            if (r != null && r != "OK") {
+                Vd.log("setSurface: $r")
+                toast("Viewer failed, see the log", long = true)
+            }
+        } catch (t: Throwable) { Vd.log("setSurface: $t") }
     }
 
     /**
@@ -197,7 +553,7 @@ class ViewerActivity : Activity(), SurfaceHolder.Callback {
      * mode and vote for that frame rate on the picture, so touches are sampled more often and frames arrive sooner.
      */
     private fun requestPanelRate(holder: SurfaceHolder) {
-        val hz = Vd.displays.firstOrNull { it.id == displayId }?.fps ?: 0 // 0 = Auto
+        val hz = Vd.display(displayId)?.fps ?: 0 // 0 = Auto
         var fastest = 0f
         try {
             @Suppress("DEPRECATION")

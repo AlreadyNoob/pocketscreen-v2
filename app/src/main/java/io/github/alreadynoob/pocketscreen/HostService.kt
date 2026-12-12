@@ -326,7 +326,7 @@ class HostService : Service() {
             this, 1, Intent(this, HostService::class.java).setAction(ACTION_STOP_ALL),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        return Notification.Builder(this, CHANNEL)
+        val b = Notification.Builder(this, CHANNEL)
             .setSmallIcon(R.drawable.ic_stat_pocketscreen)
             .setContentTitle("PocketScreen")
             .setContentText(statusText(apps))
@@ -334,8 +334,9 @@ class HostService : Service() {
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setShowWhen(false)
-            .addAction(Notification.Action.Builder(Icon.createWithResource(this, android.R.drawable.ic_delete), "Stop all", stop).build())
-            .build()
+        // Nothing to stop, so no button for it.
+        if (apps.isNotEmpty()) b.addAction(Notification.Action.Builder(Icon.createWithResource(this, android.R.drawable.ic_delete), "Stop all", stop).build())
+        return b.build()
     }
 
     private val checking = AtomicBoolean(false)
@@ -434,8 +435,7 @@ class HostService : Service() {
                 else -> null
             } ?: continue
             // The scan can be a moment old: don't act on an app that has quit since.
-            val pid = Vd.exec("pidof $pkg").trim()
-            if (!pid.startsWith("ERR") && pid.firstOrNull()?.isDigit() != true) {
+            if (!Vd.alive(pkg)) {
                 Debug.write("Auto-stop skipped: $pkg is no longer running ($reason)")
                 continue
             }
