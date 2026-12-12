@@ -30,6 +30,15 @@ android {
     }
     buildTypes {
         getByName("debug") { signingConfig = signingConfigs.getByName("pocket") }
+        // What gets released. Compose is several times slower in a debug build (no optimizing, extra checks,
+        // library code not precompiled), which is what made the alpha feel laggy. Same key, so it installs
+        // over earlier builds.
+        getByName("release") {
+            isMinifyEnabled = true
+            isShrinkResources = true
+            signingConfig = signingConfigs.getByName("pocket")
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+        }
     }
     buildFeatures {
         compose = true
@@ -51,6 +60,8 @@ dependencies {
     implementation("androidx.activity:activity-compose:1.9.3")
     implementation("androidx.navigation:navigation-compose:2.8.4")
     implementation("androidx.core:core-ktx:1.15.0")
+    // Installs the precompiled-code profiles that Compose and the other libraries ship, so screens start and scroll smoothly.
+    implementation("androidx.profileinstaller:profileinstaller:1.4.1")
     implementation("dev.rikka.shizuku:api:13.1.5")
     implementation("dev.rikka.shizuku:provider:13.1.5")
 }
