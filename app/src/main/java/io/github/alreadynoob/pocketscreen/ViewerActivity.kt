@@ -13,6 +13,8 @@ import android.os.Looper
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.Surface
+import android.view.SurfaceControl
 import android.view.SurfaceHolder
 import android.view.View
 import android.view.WindowInsets
@@ -54,6 +56,13 @@ class ViewerActivity : ComponentActivity(), SurfaceHolder.Callback, InputSink {
     private var dh = 1280
     private var landscape = false
     @Volatile private var rot = 0
+    private var displayLandscape = false
+    private var turnWorks = true
+    private var upright = false
+    private var pw = 720 // the picture as it is shown: the display's size, or swapped when it is turned upright
+    private var ph = 1280
+    private var picSc: SurfaceControl? = null
+    private var picSurface: Surface? = null
     private var pkgOnDisplay: String? = null
     private var suppressKb = false
     private var backControls = true
@@ -81,7 +90,7 @@ class ViewerActivity : ComponentActivity(), SurfaceHolder.Callback, InputSink {
                 val r = try { Vd.service?.rotation(displayId) ?: 0 } catch (_: Throwable) { 0 }
                 ui.post {
                     if (gone) { leave(); return@post }
-                    rot = r
+                    if (r != rot) turn(r)
                     val pk = pkgOnDisplay
                     if (pk != null) st.muted = Vd.isMuted(this@ViewerActivity, pk)
                     val t0 = if (pk != null) Vd.sessionStart(this@ViewerActivity, pk) else null
@@ -113,13 +122,11 @@ class ViewerActivity : ComponentActivity(), SurfaceHolder.Callback, InputSink {
         }
         dw = d.w
         dh = d.h
-        landscape = d.landscape
+        displayLandscape = d.landscape
+        rot = try { Vd.service?.rotation(displayId) ?: 0 } catch (_: Throwable) { 0 }
+        shape() // also matches the phone's orientation to what the display shows, so it fills the screen
         st.title = intent.getStringExtra(EXTRA_PKG)?.let { Apps.label(applicationContext, it) } ?: "Display #$displayId"
 
-        // Match the phone's orientation to the display so it fills the screen.
-        val lockRot = AppSettings.lockRotation(this)
-        requestedOrientation = if (landscape) (if (lockRot) ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE else ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE)
-        else (if (lockRot) ActivityInfo.SCREEN_ORIENTATION_PORTRAIT else ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if (Build.VERSION.SDK_INT >= 28) {
             val lp = window.attributes
@@ -186,7 +193,7 @@ class ViewerActivity : ComponentActivity(), SurfaceHolder.Callback, InputSink {
         box.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> fit() }
         window.decorView.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> updateGestureExclusion() }
 
-        sv.holder.setFixedSize(dw, dh)
+        sv.holder.setFixedSize(pw, ph)
         sv.holder.addCallback(this)
         sv.setOnTouchListener { v, e -> onDisplayTouch(v, e) }
 
@@ -221,10 +228,11 @@ class ViewerActivity : ComponentActivity(), SurfaceHolder.Callback, InputSink {
         val ys = FloatArray(n)
         for (i in 0 until n) {
             ids[i] = e.getPointerId(i)
-            val bx = (e.getX(i) * dw / v.width).coerceIn(0f, (dw - 1).toFloat())
-            val by = (e.getY(i) * dh / v.height).coerceIn(0f, (dh - 1).toFloat())
-            // buffer coordinates -> the display's rotated (logical) coordinates
-            when (rot) {
+            val bx = (e.getX(i) * pw / v.width).coerceIn(0f, (pw - 1).toFloat())
+            val by = (e.getY(i) * ph / v.height).coerceIn(0f, (ph - 1).toFloat())
+            // A turned picture is already upright, so the view maps straight onto the display's logical size.
+            // Otherwise: buffer coordinates -> the display's rotated (logical) coordinates.
+            if (upright) { xs[i] = bx; ys[i] = by } else when (rot) {
                 1 -> { xs[i] = by; ys[i] = dw - 1 - bx }
                 3 -> { xs[i] = dh - 1 - by; ys[i] = bx }
                 2 -> { xs[i] = dw - 1 - bx; ys[i] = dh - 1 - by }
@@ -453,6 +461,7 @@ class ViewerActivity : ComponentActivity(), SurfaceHolder.Callback, InputSink {
 
     override fun onDestroy() {
         ui.removeCallbacksAndMessages(null)
+        releasePicture()
         super.onDestroy()
     }
 
@@ -524,9 +533,9 @@ class ViewerActivity : ComponentActivity(), SurfaceHolder.Callback, InputSink {
         val cw = box.width
         val ch = box.height
         if (cw <= 0 || ch <= 0) return
-        val sc = minOf(cw.toFloat() / dw, ch.toFloat() / dh)
-        val nw = (dw * sc).toInt()
-        val nh = (dh * sc).toInt()
+        val sc = minOf(cw.toFloat() / pw, ch.toFloat() / ph)
+        val nw = (pw * sc).toInt()
+        val nh = (ph * sc).toInt()
         val lp = sv.layoutParams
         if (lp.width != nw || lp.height != nh) {
             lp.width = nw
@@ -539,13 +548,99 @@ class ViewerActivity : ComponentActivity(), SurfaceHolder.Callback, InputSink {
         // Without this the phone's screen can drop to a lower rate while it shows the viewer, which would hide the
         // display's higher refresh rate.
         requestPanelRate(holder)
+        attach(holder)
+    }
+
+    /**
+     * What the app on the display shows decides the phone's orientation and the picture's shape. A rotated display
+     * (an app that insists on landscape on a portrait or square display, say) draws its content turned inside the
+     * display's buffer, so landscape and portrait swap. A square display has no shape of its own: Android treats it
+     * as portrait, so a rotated one is landscape.
+     */
+    private fun shape() {
+        val odd = rot % 2 == 1
+        landscape = when {
+            dw != dh -> (dw > dh) != odd
+            odd -> true
+            else -> displayLandscape
+        }
+        val lockRot = AppSettings.lockRotation(this)
+        val want = if (landscape) (if (lockRot) ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE else ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE)
+        else (if (lockRot) ActivityInfo.SCREEN_ORIENTATION_PORTRAIT else ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT)
+        if (want != requestedOrientation) requestedOrientation = want
+        upright = rot != 0 && turnWorks && Build.VERSION.SDK_INT >= 33
+        pw = if (upright && odd) dh else dw
+        ph = if (upright && odd) dw else dh
+    }
+
+    /** The display's rotation changed. */
+    private fun turn(newRot: Int) {
+        rot = newRot
+        shape()
+        if (!::sv.isInitialized) return
+        sv.holder.setFixedSize(pw, ph)
+        fit()
+        val h = sv.holder
+        if (h.surface?.isValid == true) attach(h)
+    }
+
+    /** Gives the display a surface to draw on: the view's own, or one turned upright while the display is rotated. */
+    private fun attach(holder: SurfaceHolder) {
+        var target: Surface = holder.surface
+        if (upright) {
+            try { target = turnedSurface() } catch (t: Throwable) {
+                Vd.log("turning the picture failed, showing it as it is: $t")
+                turnWorks = false
+                shape()
+                sv.holder.setFixedSize(pw, ph)
+                fit()
+            }
+        } else releasePicture()
         try {
-            val r = Vd.service?.setSurface(displayId, holder.surface)
+            val r = Vd.service?.setSurface(displayId, target)
             if (r != null && r != "OK") {
                 Vd.log("setSurface: $r")
                 toast("Viewer failed, see the log", long = true)
             }
         } catch (t: Throwable) { Vd.log("setSurface: $t") }
+    }
+
+    /**
+     * A layer of our own under the view, turned by the display's rotation so the content stands upright and fills
+     * the view. The turn is done by the compositor, so nothing is copied.
+     */
+    @android.annotation.TargetApi(33)
+    private fun turnedSurface(): Surface {
+        releasePicture()
+        val parent = sv.surfaceControl
+        if (!parent.isValid) throw IllegalStateException("the view's surface isn't ready")
+        val sc = SurfaceControl.Builder().setName("PocketScreen picture").setParent(parent).setBufferSize(dw, dh).build()
+        val t = SurfaceControl.Transaction()
+        t.setLayer(sc, 1)
+        // The compositor turns the buffer (dw x dh) so its content is upright: 90 degrees counter-clockwise for
+        // rotation 1, clockwise for 3, half a turn for 2 (the values are the window system's transform flags:
+        // 4 = a clockwise quarter turn, 3 = half a turn, 7 = a counter-clockwise quarter turn).
+        t.setBufferTransform(sc, when (rot) { 1 -> 7; 3 -> 4; else -> 3 })
+        t.setVisibility(sc, true)
+        t.apply()
+        t.close()
+        picSc = sc
+        return Surface(sc).also { picSurface = it }
+    }
+
+    @android.annotation.TargetApi(33)
+    private fun releasePicture() {
+        picSurface?.release()
+        picSurface = null
+        val sc = picSc ?: return
+        picSc = null
+        try {
+            val t = SurfaceControl.Transaction()
+            t.reparent(sc, null)
+            t.apply()
+            t.close()
+        } catch (_: Throwable) {}
+        sc.release()
     }
 
     /**
@@ -588,5 +683,6 @@ class ViewerActivity : ComponentActivity(), SurfaceHolder.Callback, InputSink {
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
         try { Vd.service?.clearSurface(displayId) } catch (_: Throwable) {}
+        releasePicture()
     }
 }

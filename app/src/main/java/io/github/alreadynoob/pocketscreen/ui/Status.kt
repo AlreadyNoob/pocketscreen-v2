@@ -21,8 +21,12 @@ data class Status(
     val permitted: Boolean = false,
     val connected: Boolean = false,
     val rows: List<RunRow> = emptyList(),
+    val empty: List<Vd.Disp> = emptyList(),
     val loaded: Boolean = false,
 )
+
+/** When each display was first seen with nothing on it. */
+private val emptySince = HashMap<Int, Long>()
 
 private fun read(ctx: Context): Status {
     val running = Vd.shizukuRunning()
@@ -30,6 +34,7 @@ private fun read(ctx: Context): Status {
     if (permitted && Vd.service == null) Vd.connect(ctx)
     val connected = Vd.service != null
     var rows = emptyList<RunRow>()
+    var empty = emptyList<Vd.Disp>()
     if (connected) {
         Vd.refreshInfo()
         rows = Vd.displays.flatMap { d ->
@@ -37,8 +42,22 @@ private fun read(ctx: Context): Status {
                 RunRow(pkg, Apps.label(ctx, pkg), d, Vd.isMuted(ctx, pkg), Vd.sessionText(ctx, pkg))
             }
         }
+        // A display that has had nothing on it for a while is removed, so an app that was killed doesn't leave one behind.
+        val now = System.currentTimeMillis()
+        for (d in Vd.displays.toList()) {
+            if (rows.any { it.disp.id == d.id }) { emptySince.remove(d.id); continue }
+            val since = emptySince.getOrPut(d.id) { now }
+            if (now - since > 30_000L) {
+                emptySince.remove(d.id)
+                Vd.log("Auto-removed unused display #${d.id}")
+                Vd.releaseOnly(ctx, d.id)
+            }
+        }
+        val ids = Vd.displays.map { it.id }.toSet()
+        emptySince.keys.retainAll(ids)
+        empty = Vd.displays.filter { d -> rows.none { it.disp.id == d.id } }
     }
-    return Status(running, permitted, connected, rows, loaded = true)
+    return Status(running, permitted, connected, rows, empty, loaded = true)
 }
 
 /** Polls the state every couple of seconds. Change [bump] to refresh right away, for example after a tap. */

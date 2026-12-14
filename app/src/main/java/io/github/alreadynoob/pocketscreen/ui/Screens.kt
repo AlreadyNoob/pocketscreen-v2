@@ -128,6 +128,27 @@ fun HomeScreen() {
                     }
                 }
             }
+            // Displays with no app on them (an app that was killed leaves one behind until it is cleaned up).
+            items(status.empty, key = { "empty${it.id}" }) { d ->
+                Surface(shape = RoundedCornerShape(24.dp), color = MaterialTheme.colorScheme.surfaceContainer, modifier = Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(16.dp)) {
+                        Text("Empty display", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            "Display #${d.id} · ${d.w}×${d.h}",
+                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Spacer(Modifier.height(12.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FilledTonalButton(onClick = {
+                                act.startActivity(Intent(act, ViewerActivity::class.java).putExtra(ViewerActivity.EXTRA_DISPLAY, d.id))
+                            }, modifier = Modifier.weight(1f)) { Text("Open viewer") }
+                            OutlinedButton(onClick = {
+                                scope.launch { withContext(Dispatchers.IO) { Vd.destroyDisplay(ctx, d.id) }; bump++ }
+                            }, modifier = Modifier.weight(1f)) { Text("Destroy") }
+                        }
+                    }
+                }
+            }
         }
     }
 }
