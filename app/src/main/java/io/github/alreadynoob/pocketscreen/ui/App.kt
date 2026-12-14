@@ -118,7 +118,7 @@ fun App(mode: ThemeMode, onMode: (ThemeMode) -> Unit) {
                     nav.navigate(Tab.Home.route) { popUpTo(nav.graph.findStartDestination().id) { saveState = true }; launchSingleTop = true; restoreState = true }
                 })
             }
-            composable(Tab.Settings.route) { SettingsScreen(mode, onOpenAppearance = { nav.navigate(APPEARANCE) }) }
+            composable(Tab.Settings.route) { SettingsHome(mode, onOpenAppearance = { nav.navigate(APPEARANCE) }) }
             composable(APPEARANCE) { AppearanceScreen(mode, onMode, onBack = { nav.popBackStack() }) }
         }
     }
@@ -131,29 +131,6 @@ private fun Placeholder(title: String, text: String) {
         CenterAlignedTopAppBar(title = { Text(title) })
         Column(Modifier.fillMaxSize().padding(24.dp), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
             Text(text, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun SettingsScreen(mode: ThemeMode, onOpenAppearance: () -> Unit) {
-    Column(Modifier.fillMaxSize()) {
-        CenterAlignedTopAppBar(title = { Text("Settings") })
-        Surface(
-            onClick = onOpenAppearance,
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
-            shape = RoundedCornerShape(20.dp),
-            color = MaterialTheme.colorScheme.surfaceContainer,
-        ) {
-            Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Default.Palette, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(28.dp))
-                Column(Modifier.weight(1f).padding(horizontal = 16.dp)) {
-                    Text("Appearance", style = MaterialTheme.typography.titleMedium)
-                    Text(mode.label, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-                Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
         }
     }
 }
