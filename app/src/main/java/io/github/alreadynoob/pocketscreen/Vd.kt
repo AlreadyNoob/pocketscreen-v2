@@ -263,35 +263,42 @@ object Vd {
 
     data class Stat(val memMb: Int?, val cpu: Double?)
 
+    fun memText(s: Stat?) = s?.memMb?.let { "$it MB RAM" } ?: "– MB RAM"
+    fun cpuText(s: Stat?) = s?.cpu?.let { "${if (it < 10) String.format("%.1f", it) else it.toInt().toString()}% CPU" } ?: "–% CPU"
+
+    private val statPrev = HashMap<String, Long>()
+    private var statPrevTotal = 0L
+
     /**
-     * Approximate memory (PSS, from dumpsys meminfo) and recent CPU use (from dumpsys cpuinfo, an
-     * average over the last few minutes) for each package. Missing values are null.
+     * Memory and current CPU use of each package, read by the helper straight from /proc (a few tiny files, no
+     * dumpsys). CPU is the app's share of the whole CPU since the previous call, so the first call has none.
+     * Memory is PSS when the phone allows reading it, otherwise resident memory (a little higher). Missing values are null.
      */
+    @Synchronized
     fun appStats(pkgs: List<String>): Map<String, Stat> {
         if (pkgs.isEmpty()) return emptyMap()
-        val cpuByPkg = HashMap<String, Double>()
-        try {
-            val pat = pkgs.joinToString("|")
-            val out = exec("dumpsys cpuinfo | grep -E '/($pat)'")
-            val re = Regex("(\\d+(?:\\.\\d+)?)%\\s+\\d+/([\\w.]+)(?::[\\w.]+)?:")
-            for (line in out.lines()) {
-                val m = re.find(line) ?: continue
-                val name = m.groupValues[2]
-                if (name in pkgs) cpuByPkg[name] = (cpuByPkg[name] ?: 0.0) + (m.groupValues[1].toDoubleOrNull() ?: 0.0)
-            }
-        } catch (_: Throwable) {}
-        // dumpsys cpuinfo counts one full core as 100%, so 130% means 1.3 cores. Show share of the whole CPU.
-        val cores = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
+        val spec = pkgs.joinToString(",") { p -> procNames[p]?.takeIf { it != p }?.let { "$p|$it" } ?: p }
+        val raw = try { service?.appStats(spec) } catch (_: Throwable) { null } ?: return emptyMap()
+        if (raw.startsWith("ERR")) return emptyMap()
+        val lines = raw.lines()
+        val total = lines.firstOrNull()?.removePrefix("T:")?.trim()?.toLongOrNull() ?: return emptyMap()
+        val dTotal = total - statPrevTotal
         val res = HashMap<String, Stat>()
-        for (pkg in pkgs) {
-            var mem: Int? = null
-            try {
-                val out = exec("dumpsys meminfo $pkg")
-                val m = Regex("TOTAL PSS:\\s+(\\d+)").find(out) ?: Regex("(?m)^\\s*TOTAL\\s+(\\d+)").find(out)
-                mem = m?.groupValues?.get(1)?.toLongOrNull()?.let { (it / 1024).toInt() }
-            } catch (_: Throwable) {}
-            res[pkg] = Stat(mem, cpuByPkg[pkg]?.let { (it / cores).coerceAtMost(100.0) })
+        for (l in lines.drop(1)) {
+            val f = l.split("|")
+            if (f.size < 4) continue
+            val pkg = f[0]
+            val jiff = f[1].toLongOrNull() ?: continue
+            val rss = f[2].toLongOrNull() ?: -1L
+            val pss = f[3].toLongOrNull() ?: -1L
+            val kb = if (pss > 0) pss else rss
+            val prev = statPrev[pkg]
+            val cpu = if (prev != null && statPrevTotal > 0 && dTotal > 0) ((jiff - prev).coerceAtLeast(0L) * 100.0 / dTotal).coerceIn(0.0, 100.0) else null
+            statPrev[pkg] = jiff
+            res[pkg] = Stat(if (kb > 0) (kb / 1024).toInt() else null, cpu)
         }
+        statPrevTotal = total
+        statPrev.keys.retainAll(res.keys)
         return res
     }
 
@@ -320,6 +327,65 @@ object Vd {
     }
 
     fun removePreset(ctx: Context, pkg: String) { writePresets(ctx, presets(ctx).filter { it.first != pkg }) }
+
+    // ---- uninstalled apps ----
+
+    /**
+     * Whether [pkg] is installed. The shell is asked too, because our own view of the apps is limited. When that can't
+     * be told (not connected, an odd answer) it counts as installed, so nothing is removed by mistake.
+     */
+    fun installed(ctx: Context, pkg: String): Boolean {
+        try {
+            ctx.packageManager.getApplicationInfo(pkg, 0)
+            return true
+        } catch (_: PackageManager.NameNotFoundException) {
+        } catch (_: Throwable) { return true }
+        if (service == null) return true
+        return exec("pm path $pkg").trim().isNotEmpty() // an app that isn't installed prints nothing
+    }
+
+    private val missingSince = HashMap<String, Long>()
+
+    /** How long [pkg] has been seen uninstalled, in ms (0 the first time it is seen), or -1 while it is installed. */
+    @Synchronized fun missingFor(ctx: Context, pkg: String): Long {
+        if (installed(ctx, pkg)) { missingSince.remove(pkg); return -1L }
+        val now = System.currentTimeMillis()
+        return now - missingSince.getOrPut(pkg) { now }
+    }
+
+    /** Removes everything saved for an app that is gone: its Quick launch entry, how it ended, its timers and its own settings. Saved macros stay. */
+    fun forgetApp(ctx: Context, pkg: String) {
+        removePreset(ctx, pkg)
+        clearCrash(ctx, pkg)
+        clearAutoStop(ctx, pkg)
+        clearSession(ctx, pkg)
+        orientPrefs(ctx).edit().remove(pkg).apply()
+        setAppCfg(ctx, pkg, null)
+        if (pkg in mutedApps(ctx)) setMutedPref(ctx, pkg, false)
+        AppSettings.forgetApp(ctx, pkg)
+        log("Removed what was saved for the uninstalled app $pkg")
+    }
+
+    /**
+     * Forgets every saved app that is no longer installed. Asks twice, a few seconds apart, so an app that is only
+     * being updated (it is briefly missing then) is left alone. Slow: not for the main thread. True if anything was removed.
+     */
+    fun forgetMissing(ctx: Context): Boolean {
+        fun saved(): Set<String> {
+            val s = LinkedHashSet<String>()
+            presets(ctx).forEach { s.add(it.first) }
+            crashes(ctx).forEach { s.add(it.pkg) }
+            autoStops(ctx).forEach { s.add(it.pkg) }
+            sessionPrefs(ctx).all.keys.forEach { s.add(it) }
+            return s
+        }
+        var gone = saved().filter { !installed(ctx, it) }
+        if (gone.isEmpty()) return false
+        try { Thread.sleep(5_000L) } catch (_: InterruptedException) {}
+        gone = gone.filter { !installed(ctx, it) }
+        for (p in gone) forgetApp(ctx, p)
+        return gone.isNotEmpty()
+    }
 
     // ---- session time ----
 
@@ -662,6 +728,10 @@ object Vd {
         for ((pkg, v) in sessionPrefs(ctx).all) {
             val started = v as? Long ?: continue
             if (pkg in onDisplays || pkg in busy || now - started < 10_000L) continue
+            // An uninstalled app is gone for a reason we know, so it is not an unexpected exit. What was saved for it goes
+            // after a minute, in case it is only being updated.
+            val missing = missingFor(ctx, pkg)
+            if (missing >= 0) { if (missing >= 60_000L) forgetApp(ctx, pkg); continue }
             if (pkg in onMain) { // the user moved it to the main screen: a hand-off, not a crash
                 clearSession(ctx, pkg)
                 restoreAudio(ctx, pkg)
@@ -732,8 +802,15 @@ object Vd {
 
     /** Force-stops the apps on one display, then removes it. */
     fun destroyDisplay(ctx: Context, id: Int) {
-        tasks(id).map { it.second }.distinct().forEach { stopApp(ctx, it) }
-        releaseOnly(ctx, id)
+        // Same order as stopAppAndDisplay: apps killed while still on the display freeze the navigation gestures for
+        // about 5 s, so the display goes first (closing the windows cleanly) and the apps are force-stopped after.
+        val pkgs = tasks(id).map { it.second }.filter { it != ctx.packageName }.distinct()
+        ParkActivity.finishAll()
+        try { service?.releaseDisplay(id) } catch (_: Throwable) {}
+        pkgs.forEach { stopApp(ctx, it) }
+        refreshInfo()
+        stopHostIfIdle(ctx)
+        changed()
     }
 
     fun stopAll(ctx: Context) {
