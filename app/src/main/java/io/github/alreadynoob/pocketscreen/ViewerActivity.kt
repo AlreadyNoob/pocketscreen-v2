@@ -63,6 +63,8 @@ class ViewerActivity : ComponentActivity(), SurfaceHolder.Callback, InputSink {
     private var ph = 1280
     private var picSc: SurfaceControl? = null
     private var picSurface: Surface? = null
+    private var insL = 0 // space the picture keeps clear of on the left and right (system bars, camera cutout)
+    private var insR = 0
     private var pkgOnDisplay: String? = null
     private var suppressKb = false
     private var backControls = true
@@ -78,6 +80,30 @@ class ViewerActivity : ComponentActivity(), SurfaceHolder.Callback, InputSink {
     private var edgeStartY = 0f
     private var edgeFromLeft = false
     private val ui = Handler(Looper.getMainLooper())
+
+    // Memory and CPU of the app on this display, read once a second while "Show memory and CPU" is on.
+    private var statBusy = false
+    private val statLoop = object : Runnable {
+        override fun run() {
+            val pk = pkgOnDisplay
+            if (pk != null && AppSettings.showStats(this@ViewerActivity)) {
+                if (!statBusy) {
+                    statBusy = true
+                    Thread {
+                        try {
+                            val s = Vd.appStats(listOf(pk))[pk]
+                            ui.post { st.statMem = Vd.memText(s); st.statCpu = Vd.cpuText(s) }
+                        } catch (_: Throwable) {
+                        } finally { statBusy = false }
+                    }.start()
+                }
+            } else if (st.statMem.isNotEmpty()) {
+                st.statMem = ""
+                st.statCpu = ""
+            }
+            ui.postDelayed(this, 1000)
+        }
+    }
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density + 0.5f).toInt()
     private fun toast(s: String, long: Boolean = false) = Toast.makeText(this, s, if (long) Toast.LENGTH_LONG else Toast.LENGTH_SHORT).show()
@@ -157,7 +183,8 @@ class ViewerActivity : ComponentActivity(), SurfaceHolder.Callback, InputSink {
             st.cutLeft = ins.displayCutout?.safeInsetLeft ?: 0
             st.cutRight = ins.displayCutout?.safeInsetRight ?: 0
             if (st.fullscreen) v.setPadding(0, 0, 0, ime.bottom)
-            else v.setPadding(cut.left, cut.top, cut.right, maxOf(cut.bottom, ime.bottom))
+            else v.setPadding(0, cut.top, 0, maxOf(cut.bottom, ime.bottom))
+            sidesFor(ins)
             val was = kbVisible
             kbVisible = visible
             // Only on the shown -> hidden change, so a keyboard that is still opening isn't cancelled.
@@ -185,7 +212,7 @@ class ViewerActivity : ComponentActivity(), SurfaceHolder.Callback, InputSink {
         sv.sink = this
         suppressKb = AppSettings.suppressKeyboard(this)
         if (suppressKb) sv.editorAllowed = false
-        box.addView(sv, FrameLayout.LayoutParams(1, 1, Gravity.CENTER))
+        box.addView(sv, FrameLayout.LayoutParams(1, 1, Gravity.LEFT or Gravity.CENTER_VERTICAL))
         val overlay = ComposeView(this)
         overlay.setContent { PocketTheme(Prefs.themeMode(this)) { ViewerFloating(st, acts) } }
         box.addView(overlay, FrameLayout.LayoutParams(-1, -1))
@@ -283,9 +310,46 @@ class ViewerActivity : ComponentActivity(), SurfaceHolder.Callback, InputSink {
             setEditor(false)
             if (Build.VERSION.SDK_INT < 30) { kbVisible = false; st.kbOn = false }
         } else {
-            showKeyboard(imm, 0)
+            // Ask what the app's text field wants from the keyboard first (off the main thread), then open it like that.
+            Thread {
+                val f = readField()
+                ui.post {
+                    if (isDestroyed) return@post
+                    sv.field = f
+                    Debug.write("viewer: app text field -> " + (f?.let { "inputType=0x${Integer.toHexString(it.inputType)} imeOptions=0x${Integer.toHexString(it.imeOptions)} newline=${it.enterIsNewline}" } ?: "not found, plain keys without suggestions"))
+                    showKeyboard(imm, 0)
+                }
+            }.start()
             if (Build.VERSION.SDK_INT < 30) { kbVisible = true; st.kbOn = true }
         }
+    }
+
+    /** What the app on this display asked of the keyboard for its text field, read from the system. Null when not found. */
+    private fun readField(): FieldInfo? {
+        val pk = pkgOnDisplay ?: return null
+        return try {
+            val out = Vd.exec("dumpsys input_method | grep -E 'inputType=0x|packageName='")
+            if (out.startsWith("ERR")) return null
+            val typeRe = Regex("inputType=0x([0-9a-fA-F]+)")
+            val optRe = Regex("imeOptions=0x([0-9a-fA-F]+)")
+            val pkgRe = Regex("packageName=(\\S+)")
+            var found: FieldInfo? = null
+            var type = -1
+            var opt = 0
+            for (line in out.lineSequence()) {
+                val t = typeRe.find(line)
+                if (t != null) {
+                    type = t.groupValues[1].toLong(16).toInt()
+                    opt = optRe.find(line)?.groupValues?.get(1)?.toLong(16)?.toInt() ?: 0
+                    continue
+                }
+                val n = pkgRe.find(line)?.groupValues?.get(1)
+                if (n != null && type != -1 && n == pk) found = FieldInfo(type, opt)
+                type = -1
+            }
+            if (found == null) Debug.write("viewer: no text field of $pk in the system's report: ${out.take(400).replace('\n', '|')}")
+            found
+        } catch (_: Throwable) { null }
     }
 
     /**
@@ -440,6 +504,7 @@ class ViewerActivity : ComponentActivity(), SurfaceHolder.Callback, InputSink {
     override fun onResume() {
         super.onResume()
         ui.post(poll)
+        ui.post(statLoop)
         // Coming back after a long time away: attach the surface again if it is already valid (the SurfaceView may
         // not be recreated), and reconnect the service if the system dropped it.
         if (::sv.isInitialized) {
@@ -456,6 +521,7 @@ class ViewerActivity : ComponentActivity(), SurfaceHolder.Callback, InputSink {
 
     override fun onPause() {
         ui.removeCallbacks(poll)
+        ui.removeCallbacks(statLoop)
         super.onPause()
     }
 
@@ -530,18 +596,53 @@ class ViewerActivity : ComponentActivity(), SurfaceHolder.Callback, InputSink {
 
     /** The picture keeps the display's shape: it is scaled to fit the space and centered. */
     private fun fit() {
-        val cw = box.width
+        val cw = box.width - insL - insR
         val ch = box.height
         if (cw <= 0 || ch <= 0) return
         val sc = minOf(cw.toFloat() / pw, ch.toFloat() / ph)
         val nw = (pw * sc).toInt()
         val nh = (ph * sc).toInt()
-        val lp = sv.layoutParams
-        if (lp.width != nw || lp.height != nh) {
+        // Centered on the screen, unless that would put it under the camera cutout: then it moves just clear of it.
+        val x = ((box.width - nw) / 2).coerceIn(insL, maxOf(insL, box.width - insR - nw))
+        val lp = sv.layoutParams as FrameLayout.LayoutParams
+        if (lp.width != nw || lp.height != nh || lp.leftMargin != x) {
             lp.width = nw
             lp.height = nh
+            lp.leftMargin = x
             sv.layoutParams = lp
         }
+    }
+
+    /**
+     * The left and right edges. The whole window is no longer padded by the camera cutout (a cutout on one side used to
+     * push the bar and the picture away from that edge). The picture keeps clear of it and is centered on the screen
+     * when there is room. The bar only keeps clear where the cutout really is in the way: a camera in the middle of the
+     * left edge, in landscape, doesn't touch a bar along the top.
+     */
+    private fun sidesFor(ins: WindowInsetsCompat) {
+        if (st.fullscreen) { applySides(0, 0, 0, 0); return }
+        val all = ins.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
+        val sys = ins.getInsets(WindowInsetsCompat.Type.systemBars())
+        val cut = ins.getInsets(WindowInsetsCompat.Type.displayCutout())
+        var barL = sys.left
+        var barR = sys.right
+        if (cut.left > 0 || cut.right > 0) {
+            val w = window.decorView.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
+            val band = Rect(0, all.top, w, all.top + dp(64)) // where the bar is
+            for (rc in ins.displayCutout?.boundingRects.orEmpty()) {
+                if (!Rect.intersects(rc, band)) continue
+                if (rc.centerX() < w / 2) barL = maxOf(barL, cut.left) else barR = maxOf(barR, cut.right)
+            }
+        }
+        applySides(all.left, all.right, barL, barR)
+    }
+
+    private fun applySides(l: Int, r: Int, barL: Int, barR: Int) {
+        insL = l
+        insR = r
+        if (st.barL != barL) st.barL = barL
+        if (st.barR != barR) st.barR = barR
+        if (::box.isInitialized && ::sv.isInitialized) fit()
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) {
@@ -617,13 +718,14 @@ class ViewerActivity : ComponentActivity(), SurfaceHolder.Callback, InputSink {
         val sc = SurfaceControl.Builder().setName("PocketScreen picture").setParent(parent).setBufferSize(dw, dh).build()
         val t = SurfaceControl.Transaction()
         t.setLayer(sc, 1)
-        // The compositor turns the buffer (dw x dh) so its content is upright: 90 degrees counter-clockwise for
-        // rotation 1, clockwise for 3, half a turn for 2 (the values are the window system's transform flags:
-        // 4 = a clockwise quarter turn, 3 = half a turn, 7 = a counter-clockwise quarter turn).
-        t.setBufferTransform(sc, when (rot) { 1 -> 7; 3 -> 4; else -> 3 })
         t.setVisibility(sc, true)
         t.apply()
         t.close()
+        // The turn itself is done by the background service (a buffer transform set here would be reset with every
+        // new frame, and the matrix call isn't open to apps): a quarter turn counter-clockwise for rotation 1,
+        // clockwise for 3, half a turn for 2, moved back into the view's area.
+        val r = try { Vd.service?.turnLayer(sc, dw, dh, rot) } catch (e: Throwable) { "ERR: $e" }
+        if (r != "OK") { sc.release(); throw IllegalStateException(r ?: "no service") }
         picSc = sc
         return Surface(sc).also { picSurface = it }
     }
