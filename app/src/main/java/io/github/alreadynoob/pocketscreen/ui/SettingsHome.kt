@@ -83,16 +83,16 @@ fun SettingsHome(mode: ThemeMode, onOpenAppearance: () -> Unit) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     Column(Modifier.fillMaxSize()) {
-        CenterAlignedTopAppBar(title = { Text("Settings") })
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(bottom = 24.dp)) {
+            Hero("Settings")
             Surface(
                 onClick = onOpenAppearance,
-                modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
-                shape = RoundedCornerShape(24.dp),
+                modifier = Modifier.fillMaxWidth(),
+                shape = MaterialTheme.shapes.extraLarge,
                 color = MaterialTheme.colorScheme.surfaceContainer,
             ) {
                 Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Default.Palette, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(28.dp))
+                    IconTile(Icons.Default.Palette, MaterialTheme.colorScheme.primaryContainer, MaterialTheme.colorScheme.onPrimaryContainer, size = 52.dp, radius = 18.dp)
                     Column(Modifier.weight(1f).padding(horizontal = 16.dp)) {
                         Text("Appearance", style = MaterialTheme.typography.titleMedium)
                         Text(mode.label, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -202,8 +202,8 @@ private fun Section(title: String, note: String? = null, content: @Composable Co
         title, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary,
         modifier = Modifier.padding(start = 8.dp, top = 20.dp, bottom = 8.dp),
     )
-    Surface(shape = RoundedCornerShape(24.dp), color = MaterialTheme.colorScheme.surfaceContainer, modifier = Modifier.fillMaxWidth()) {
-        Column(content = content)
+    Surface(shape = MaterialTheme.shapes.extraLarge, color = MaterialTheme.colorScheme.surfaceContainer, modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(vertical = 6.dp), content = content)
     }
     if (note != null) {
         Text(

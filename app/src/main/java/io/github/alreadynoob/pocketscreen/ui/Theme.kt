@@ -2,6 +2,12 @@ package io.github.alreadynoob.pocketscreen.ui
 
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Shapes
+import androidx.compose.material3.Typography
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
@@ -37,8 +43,14 @@ private val LightScheme = lightColorScheme(
     surfaceContainerHighest = Color(0xFFDDE4E1),
     outline = Color(0xFF6F7976),
     outlineVariant = Color(0xFFBFC9C5),
+    tertiary = Color(0xFF8A5100),
+    onTertiary = Color.White,
+    tertiaryContainer = Color(0xFFFFDDB8),
+    onTertiaryContainer = Color(0xFF2C1600),
     error = Color(0xFFBA1A1A),
     onError = Color.White,
+    errorContainer = Color(0xFFFFDAD6),
+    onErrorContainer = Color(0xFF410002),
 )
 
 private val DarkScheme = darkColorScheme(
@@ -63,8 +75,14 @@ private val DarkScheme = darkColorScheme(
     surfaceContainerHighest = Color(0xFF2F3634),
     outline = Color(0xFF899390),
     outlineVariant = Color(0xFF3F4946),
+    tertiary = Color(0xFFFFB866),
+    onTertiary = Color(0xFF492900),
+    tertiaryContainer = Color(0xFF693C00),
+    onTertiaryContainer = Color(0xFFFFDDB8),
     error = Color(0xFFFFB4AB),
     onError = Color(0xFF690005),
+    errorContainer = Color(0xFF93000A),
+    onErrorContainer = Color(0xFFFFDAD6),
 )
 
 private val AmoledScheme = DarkScheme.copy(
@@ -93,5 +111,27 @@ fun PocketTheme(mode: ThemeMode, content: @Composable () -> Unit) {
         ThemeMode.Dark -> DarkScheme
         ThemeMode.Amoled -> AmoledScheme
     }
-    MaterialTheme(colorScheme = scheme, content = content)
+    MaterialTheme(colorScheme = scheme, shapes = PocketShapes, typography = PocketTypography, content = content)
+}
+
+// Material 3 Expressive: big, round shapes and bold, tight headlines.
+private val PocketShapes = Shapes(
+    extraSmall = RoundedCornerShape(12.dp),
+    small = RoundedCornerShape(16.dp),
+    medium = RoundedCornerShape(24.dp),
+    large = RoundedCornerShape(28.dp),
+    extraLarge = RoundedCornerShape(36.dp),
+)
+
+private val PocketTypography = Typography().let { t ->
+    t.copy(
+        headlineLarge = t.headlineLarge.copy(fontWeight = FontWeight.ExtraBold, fontSize = 38.sp, lineHeight = 44.sp, letterSpacing = (-0.5).sp),
+        headlineMedium = t.headlineMedium.copy(fontWeight = FontWeight.Bold, letterSpacing = (-0.25).sp),
+        titleLarge = t.titleLarge.copy(fontWeight = FontWeight.Bold),
+        titleMedium = t.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+        titleSmall = t.titleSmall.copy(fontWeight = FontWeight.Bold),
+        labelLarge = t.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+        labelMedium = t.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+        labelSmall = t.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+    )
 }
