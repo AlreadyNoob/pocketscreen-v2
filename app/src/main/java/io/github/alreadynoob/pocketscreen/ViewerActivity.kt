@@ -69,6 +69,7 @@ class ViewerActivity : ComponentActivity(), SurfaceHolder.Callback, InputSink {
     private var suppressKb = false
     private var backControls = true
     private var taps: TapDots? = null
+    private var macroUi: MacroUi? = null
     private var lastBack = 0L
     private var kbVisible = false
     private var startedHidden = false
@@ -201,6 +202,7 @@ class ViewerActivity : ComponentActivity(), SurfaceHolder.Callback, InputSink {
             touch = { toggleTouch() },
             lock = { toggleLock() },
             taps = { toggleTaps() },
+            macro = { toggleMacro() },
         )
         val bar = ComposeView(this)
         bar.setContent { PocketTheme(Prefs.themeMode(this)) { ViewerBar(st, acts) } }
@@ -296,6 +298,8 @@ class ViewerActivity : ComponentActivity(), SurfaceHolder.Callback, InputSink {
     // ---- touch ----
 
     private fun onDisplayTouch(v: View, e: MotionEvent): Boolean {
+        // While a macro is playing, your own touches on the display are ignored so they cannot clash with its taps.
+        if (Macro.state(displayId) == Macro.PLAYING) return true
         // View-only: touches are swallowed. The "Touch input off" chip at the top says so.
         if (!st.touch) return true
         val masked = e.actionMasked
@@ -437,6 +441,9 @@ class ViewerActivity : ComponentActivity(), SurfaceHolder.Callback, InputSink {
     // ---- leaving: only via the arrow ----
 
     private fun leave() {
+        // Unsaved macro changes: ask first (Save / Discard / Keep editing), then come back here.
+        if (macroUi?.confirmLeave { leave() } == true) return
+        macroUi?.dismissAll()
         startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP))
         finish()
     }
@@ -584,6 +591,7 @@ class ViewerActivity : ComponentActivity(), SurfaceHolder.Callback, InputSink {
 
     override fun onDestroy() {
         ui.removeCallbacksAndMessages(null)
+        macroUi?.dismissAll()
         releasePicture()
         super.onDestroy()
     }
@@ -600,6 +608,9 @@ class ViewerActivity : ComponentActivity(), SurfaceHolder.Callback, InputSink {
         pkgOnDisplay = pkg
         st.muted = Vd.isMuted(this, pkg)
         st.touch = AppSettings.touchInput(this, pkg)
+        // The macro controls exist only for apps that have Macro switched on in their settings.
+        st.macroOn = AppSettings.macroEnabled(this, pkg)
+        if (macroUi == null && st.macroOn) makeMacroUi()
         if (!fsDecided) {
             fsDecided = true
             if (AppSettings.fullscreen(this, pkg)) setFullscreen(true)
@@ -614,7 +625,27 @@ class ViewerActivity : ComponentActivity(), SurfaceHolder.Callback, InputSink {
     private fun toggleLock() {
         st.locked = !st.locked
         AppSettings.setUiLocked(this, st.locked)
+        macroUi?.locked = st.locked
         toast(if (st.locked) "Floating buttons locked in place" else "Floating buttons unlocked")
+    }
+
+    private fun makeMacroUi() {
+        macroUi = MacroUi(this, box, sv, { pkgOnDisplay }, { displayId }, { if (upright) Triple(pw, ph, 0) else Triple(dw, dh, rot) }).also { it.locked = st.locked }
+    }
+
+    /** Hides or shows the macro button. It is the same switch as the app's Macro setting, so it stays after the viewer closes. */
+    private fun toggleMacro() {
+        val pk = pkgOnDisplay ?: return toast("App not detected on this display yet")
+        val want = !AppSettings.macroEnabled(this, pk)
+        val mu = macroUi
+        if (!want && mu != null) {
+            if (mu.busy()) return toast("Stop the macro first")
+            if (mu.confirmLeave { toggleMacro() }) return // unsaved changes: asked about first, then it comes back here
+            mu.setShown(false)
+        }
+        AppSettings.setMacroEnabled(this, pk, want)
+        st.macroOn = want
+        if (want) { if (mu != null) mu.setShown(true) else makeMacroUi() }
     }
 
     /** Turns touch input on or off for this app. It is the same switch as the app's Touch input setting. */

@@ -41,6 +41,8 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.TouchApp
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -96,6 +98,7 @@ class ViewerState {
     var statMem by mutableStateOf("")
     var statCpu by mutableStateOf("")
     var showTaps by mutableStateOf(false)
+    var macroOn by mutableStateOf(true)
     /** Where the floating buttons are in the window, so a back swipe that starts on them isn't taken for Back. */
     var floatLeft = 0
     var floatTop = 0
@@ -111,6 +114,7 @@ class ViewerActs(
     val touch: () -> Unit,
     val lock: () -> Unit,
     val taps: () -> Unit,
+    val macro: () -> Unit,
 )
 
 @Composable
@@ -180,6 +184,11 @@ fun ViewerBar(st: ViewerState, a: ViewerActs) {
                             text = { Text(if (st.locked) "Unlock floating buttons" else "Lock floating buttons") },
                             leadingIcon = { Icon(if (st.locked) Icons.Default.LockOpen else Icons.Default.Lock, null) },
                             onClick = { menu = false; a.lock() },
+                        )
+                        DropdownMenuItem(
+                            text = { Text(if (st.macroOn) "Hide macro" else "Show macro") },
+                            leadingIcon = { Icon(if (st.macroOn) Icons.Default.VisibilityOff else Icons.Default.Visibility, null) },
+                            onClick = { menu = false; a.macro() },
                         )
                         DropdownMenuItem(
                             text = { Text(if (st.showTaps) "Hide taps" else "Show taps") },

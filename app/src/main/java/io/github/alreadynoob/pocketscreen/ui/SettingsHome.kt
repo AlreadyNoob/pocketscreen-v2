@@ -162,6 +162,14 @@ fun SettingsHome(mode: ThemeMode, onOpenAppearance: () -> Unit) {
             val pcts = (0..100 step 5).toList()
             Section("Floating buttons", "Drag them anywhere in the viewer. Portrait and landscape remember their own spots.") {
                 SliderRow(
+                    "Button size", "Size of the floating buttons: exit full screen and the macro button. Applies the next time you open the viewer.",
+                    (70..150 step 10).toList(), AppSettings.floatScale(ctx), { "$it%" },
+                ) { AppSettings.setFloatScale(ctx, it) }
+                SliderRow(
+                    "Macro button opacity", "How visible the macro button is. Even when invisible it stays where you left it, and tapping that spot opens the macro controls. Applies the next time you open the viewer.",
+                    pcts, AppSettings.macroOpacity(ctx), { opLabel(it) },
+                ) { AppSettings.setMacroOpacity(ctx, it) }
+                SliderRow(
                     "Exit button opacity", "How visible the exit full screen button is. Even when invisible it stays where you left it, and tapping that spot leaves full screen. Applies the next time you open the viewer.",
                     pcts, AppSettings.exitOpacity(ctx), { opLabel(it) },
                 ) { AppSettings.setExitOpacity(ctx, it) }
