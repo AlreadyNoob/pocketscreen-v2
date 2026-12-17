@@ -148,6 +148,15 @@ fun SettingsHome(mode: ThemeMode, onOpenAppearance: () -> Unit) {
                 ToggleRow("Lock rotation in viewer", "The viewer stays in the display's orientation and never rotates when you turn the phone. Applies the next time you open the viewer.", AppSettings.lockRotation(ctx)) {
                     AppSettings.setLockRotation(ctx, it)
                 }
+                ToggleRow("Show memory and CPU", "Shows each running app's memory and CPU use on Home and at the top of the viewer.", AppSettings.showStats(ctx)) {
+                    AppSettings.setShowStats(ctx, it)
+                }
+                ToggleRow("Show taps", "Shows a small circle where you touch the viewer. Also in the viewer's menu.", AppSettings.showTaps(ctx)) {
+                    AppSettings.setShowTaps(ctx, it)
+                }
+                ToggleRow("Confirm before stopping an app", "Asks first when you tap Stop on an app. Turn off to stop it straight away.", AppSettings.confirmStop(ctx)) {
+                    AppSettings.setConfirmStop(ctx, it)
+                }
             }
 
             val pcts = (0..100 step 5).toList()

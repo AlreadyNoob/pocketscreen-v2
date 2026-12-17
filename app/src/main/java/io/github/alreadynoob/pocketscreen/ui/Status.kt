@@ -6,6 +6,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.State
 import androidx.compose.runtime.produceState
 import androidx.compose.ui.platform.LocalContext
+import io.github.alreadynoob.pocketscreen.AppSettings
 import io.github.alreadynoob.pocketscreen.Apps
 import io.github.alreadynoob.pocketscreen.Vd
 import kotlinx.coroutines.Dispatchers
@@ -29,6 +30,8 @@ data class Status(
 private val emptySince = HashMap<Int, Long>()
 
 private fun read(ctx: Context): Status {
+    // An app that was uninstalled while it was in Quick launch, had a timer or a session is forgotten.
+    try { Vd.forgetMissing(ctx) } catch (_: Throwable) {}
     val running = Vd.shizukuRunning()
     val permitted = Vd.permitted()
     if (permitted && Vd.service == null) Vd.connect(ctx)
@@ -78,5 +81,18 @@ fun rememberAppIcon(pkg: String): State<Bitmap?> {
     val ctx = LocalContext.current.applicationContext
     return produceState<Bitmap?>(null, pkg) {
         value = Apps.icon(ctx, pkg) { b -> value = b }
+    }
+}
+
+/** Memory and CPU of each running app, refreshed every second. Null while "Show memory and CPU" is off. */
+@Composable
+fun rememberAppStats(pkgs: List<String>): State<Map<String, Vd.Stat>?> {
+    val ctx = LocalContext.current.applicationContext
+    return produceState<Map<String, Vd.Stat>?>(null, pkgs) {
+        while (true) {
+            value = if (!AppSettings.showStats(ctx) || pkgs.isEmpty()) null
+            else withContext(Dispatchers.IO) { try { Vd.appStats(pkgs) } catch (_: Throwable) { emptyMap() } }
+            delay(1000)
+        }
     }
 }

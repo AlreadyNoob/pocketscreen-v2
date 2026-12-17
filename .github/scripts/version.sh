@@ -38,4 +38,7 @@ else
   } > notes.md
 fi
 
+# Notes written by hand for this version win over the ones built from the commit messages.
+if [ -f ".github/release-notes/$VERSION.md" ]; then cp ".github/release-notes/$VERSION.md" notes.md; fi
+
 echo "VERSION=$VERSION"

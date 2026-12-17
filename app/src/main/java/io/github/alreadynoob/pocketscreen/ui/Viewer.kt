@@ -1,6 +1,11 @@
 package io.github.alreadynoob.pocketscreen.ui
 
+import android.content.res.Configuration
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -84,6 +89,13 @@ class ViewerState {
     var panelOpen by mutableStateOf(false)
     var cutLeft by mutableIntStateOf(0)
     var cutRight by mutableIntStateOf(0)
+    /** Extra space the bar keeps clear of on the left and right (system bars, or a camera cutout that is really in its way). */
+    var barL by mutableIntStateOf(0)
+    var barR by mutableIntStateOf(0)
+    /** Memory and CPU of the app, empty while "Show memory and CPU" is off. */
+    var statMem by mutableStateOf("")
+    var statCpu by mutableStateOf("")
+    var showTaps by mutableStateOf(false)
     /** Where the floating buttons are in the window, so a back swipe that starts on them isn't taken for Back. */
     var floatLeft = 0
     var floatTop = 0
@@ -98,54 +110,91 @@ class ViewerActs(
     val mute: () -> Unit,
     val touch: () -> Unit,
     val lock: () -> Unit,
+    val taps: () -> Unit,
 )
 
 @Composable
-private fun Chip(text: String, container: Color, content: Color) {
+internal fun Chip(text: String, container: Color, content: Color) {
     Surface(shape = CircleShape, color = container, contentColor = content) {
         Text(text, Modifier.padding(horizontal = 10.dp, vertical = 3.dp), style = MaterialTheme.typography.labelSmall, maxLines = 1)
     }
 }
 
-/** The slim bar above the display: back, the app's name with small chips, then full screen, keyboard and a menu. */
+/**
+ * The slim bar above the display: back, the app's name, then full screen, keyboard and a menu. The chips (running time,
+ * memory and CPU, warnings, shape) sit under the name in landscape; in portrait they get a row of their own across the
+ * whole width and wrap onto more lines when needed.
+ */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ViewerBar(st: ViewerState, a: ViewerActs) {
     var menu by remember { mutableStateOf(false) }
-    Surface(color = MaterialTheme.colorScheme.surfaceContainer, modifier = Modifier.fillMaxWidth()) {
-        Row(Modifier.height(64.dp).padding(horizontal = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = a.back) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back to the app list") }
-            Column(Modifier.weight(1f).padding(horizontal = 6.dp), verticalArrangement = Arrangement.Center) {
-                Text(st.title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    if (st.inputError) Chip("Input problem", MaterialTheme.colorScheme.errorContainer, MaterialTheme.colorScheme.onErrorContainer)
-                    if (st.running.isNotEmpty()) Chip(st.running, MaterialTheme.colorScheme.primaryContainer, MaterialTheme.colorScheme.onPrimaryContainer)
-                    if (st.shape.isNotEmpty()) Chip(st.shape, MaterialTheme.colorScheme.surfaceContainerHighest, MaterialTheme.colorScheme.onSurfaceVariant)
+    val cs = MaterialTheme.colorScheme
+    val dark = isSystemInDarkTheme()
+    // "Sound muted" and "Touch input off": a soft amber, so they differ from the green and grey chips without glaring.
+    val warnBg = if (dark) Color(0xFF5C3B00) else Color(0xFFFFE0B2)
+    val warnFg = if (dark) Color(0xFFFFD9A0) else Color(0xFF6D3F00)
+    val portrait = LocalConfiguration.current.orientation == Configuration.ORIENTATION_PORTRAIT
+    val density = LocalDensity.current
+    val padL = 6.dp + with(density) { st.barL.toDp() }
+    val padR = 6.dp + with(density) { st.barR.toDp() }
+    val hasChips = st.inputError || st.running.isNotEmpty() || st.statMem.isNotEmpty() || st.muted || !st.touch || st.shape.isNotEmpty()
+    val chips: @Composable () -> Unit = {
+        if (st.inputError) Chip("Input problem", cs.errorContainer, cs.onErrorContainer)
+        if (st.running.isNotEmpty()) Chip(st.running, cs.primaryContainer, cs.onPrimaryContainer)
+        if (st.statMem.isNotEmpty()) {
+            Chip(st.statMem, cs.primaryContainer, cs.onPrimaryContainer)
+            Chip(st.statCpu, cs.primaryContainer, cs.onPrimaryContainer)
+        }
+        if (st.muted) Chip("Sound muted", warnBg, warnFg)
+        if (!st.touch) Chip("Touch input off", warnBg, warnFg)
+        if (st.shape.isNotEmpty()) Chip(st.shape, cs.surfaceContainerHighest, cs.onSurfaceVariant)
+    }
+    Surface(color = cs.surfaceContainer, modifier = Modifier.fillMaxWidth()) {
+        Column {
+            Row(Modifier.height(if (portrait) 56.dp else 64.dp).padding(start = padL, end = padR), verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = a.back) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back to the app list") }
+                Column(Modifier.weight(1f).padding(horizontal = 6.dp), verticalArrangement = Arrangement.Center) {
+                    Text(st.title, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (!portrait) Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) { chips() }
+                }
+                IconButton(onClick = { a.fullscreen(true) }) { Icon(Icons.Default.Fullscreen, "Full screen") }
+                IconButton(
+                    onClick = a.keyboard,
+                    colors = if (st.kbOn) IconButtonDefaults.filledTonalIconButtonColors() else IconButtonDefaults.iconButtonColors(),
+                ) { Icon(Icons.Default.Keyboard, "Keyboard") }
+                Box {
+                    IconButton(onClick = { menu = true }) { Icon(Icons.Default.MoreVert, "More") }
+                    DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                        DropdownMenuItem(
+                            text = { Text(if (st.muted) "Unmute audio" else "Mute audio") },
+                            leadingIcon = { Icon(if (st.muted) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp, null) },
+                            onClick = { menu = false; a.mute() },
+                        )
+                        DropdownMenuItem(
+                            text = { Text(if (st.touch) "Turn off touch input" else "Turn on touch input") },
+                            leadingIcon = { Icon(Icons.Default.TouchApp, null) },
+                            onClick = { menu = false; a.touch() },
+                        )
+                        DropdownMenuItem(
+                            text = { Text(if (st.locked) "Unlock floating buttons" else "Lock floating buttons") },
+                            leadingIcon = { Icon(if (st.locked) Icons.Default.LockOpen else Icons.Default.Lock, null) },
+                            onClick = { menu = false; a.lock() },
+                        )
+                        DropdownMenuItem(
+                            text = { Text(if (st.showTaps) "Hide taps" else "Show taps") },
+                            leadingIcon = { Icon(Icons.Default.TouchApp, null) },
+                            onClick = { menu = false; a.taps() },
+                        )
+                    }
                 }
             }
-            IconButton(onClick = { a.fullscreen(true) }) { Icon(Icons.Default.Fullscreen, "Full screen") }
-            IconButton(
-                onClick = a.keyboard,
-                colors = if (st.kbOn) IconButtonDefaults.filledTonalIconButtonColors() else IconButtonDefaults.iconButtonColors(),
-            ) { Icon(Icons.Default.Keyboard, "Keyboard") }
-            Box {
-                IconButton(onClick = { menu = true }) { Icon(Icons.Default.MoreVert, "More") }
-                DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                    DropdownMenuItem(
-                        text = { Text(if (st.muted) "Unmute audio" else "Mute audio") },
-                        leadingIcon = { Icon(if (st.muted) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp, null) },
-                        onClick = { menu = false; a.mute() },
-                    )
-                    DropdownMenuItem(
-                        text = { Text(if (st.touch) "Turn off touch input" else "Turn on touch input") },
-                        leadingIcon = { Icon(Icons.Default.TouchApp, null) },
-                        onClick = { menu = false; a.touch() },
-                    )
-                    DropdownMenuItem(
-                        text = { Text(if (st.locked) "Unlock floating buttons" else "Lock floating buttons") },
-                        leadingIcon = { Icon(if (st.locked) Icons.Default.LockOpen else Icons.Default.Lock, null) },
-                        onClick = { menu = false; a.lock() },
-                    )
-                }
+            if (portrait && hasChips) {
+                FlowRow(
+                    Modifier.fillMaxWidth().padding(start = padL + 6.dp, end = padR + 6.dp, bottom = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) { chips() }
             }
         }
     }

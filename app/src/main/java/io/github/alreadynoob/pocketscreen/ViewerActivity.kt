@@ -68,12 +68,12 @@ class ViewerActivity : ComponentActivity(), SurfaceHolder.Callback, InputSink {
     private var pkgOnDisplay: String? = null
     private var suppressKb = false
     private var backControls = true
+    private var taps: TapDots? = null
     private var lastBack = 0L
     private var kbVisible = false
     private var startedHidden = false
     private var kbToggledByUser = false
     private var fsDecided = false
-    private var lastTouchHint = 0L
     private var edgeTracking = false
     private var edgeFired = false
     private var edgeStartX = 0f
@@ -200,6 +200,7 @@ class ViewerActivity : ComponentActivity(), SurfaceHolder.Callback, InputSink {
             mute = { toggleMute() },
             touch = { toggleTouch() },
             lock = { toggleLock() },
+            taps = { toggleTaps() },
         )
         val bar = ComposeView(this)
         bar.setContent { PocketTheme(Prefs.themeMode(this)) { ViewerBar(st, acts) } }
@@ -213,6 +214,8 @@ class ViewerActivity : ComponentActivity(), SurfaceHolder.Callback, InputSink {
         suppressKb = AppSettings.suppressKeyboard(this)
         if (suppressKb) sv.editorAllowed = false
         box.addView(sv, FrameLayout.LayoutParams(1, 1, Gravity.LEFT or Gravity.CENTER_VERTICAL))
+        st.showTaps = AppSettings.showTaps(this)
+        taps = TapDots().also { box.addView(it, FrameLayout.LayoutParams(-1, -1)) }
         val overlay = ComposeView(this)
         overlay.setContent { PocketTheme(Prefs.themeMode(this)) { ViewerFloating(st, acts) } }
         box.addView(overlay, FrameLayout.LayoutParams(-1, -1))
@@ -231,23 +234,77 @@ class ViewerActivity : ComponentActivity(), SurfaceHolder.Callback, InputSink {
         loadApp()
     }
 
+    /** Turns "Show taps" on or off right away. It is the same switch as in Settings. */
+    private fun toggleTaps() {
+        st.showTaps = !st.showTaps
+        AppSettings.setShowTaps(this, st.showTaps)
+        if (!st.showTaps) taps?.clear()
+    }
+
+    /** "Show taps": a small circle under each finger on the display, and a ring that fades where it lifted. Never takes a touch itself. */
+    private inner class TapDots : View(this@ViewerActivity) {
+        private val d = resources.displayMetrics.density
+        private val fill = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            style = android.graphics.Paint.Style.FILL; color = android.graphics.Color.argb(80, 255, 255, 255)
+        }
+        private val ring = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            style = android.graphics.Paint.Style.STROKE; strokeWidth = 2f * d; color = android.graphics.Color.WHITE
+        }
+        private val radius = 16f * d
+        private val fingers = HashMap<Int, android.graphics.PointF>()
+        private val rings = ArrayList<Triple<Float, Float, Long>>() // x, y, when it lifted
+
+        fun track(e: MotionEvent, v: View) {
+            val ox = v.left.toFloat()
+            val oy = v.top.toFloat()
+            val i = e.actionIndex
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN ->
+                    fingers[e.getPointerId(i)] = android.graphics.PointF(e.getX(i) + ox, e.getY(i) + oy)
+                MotionEvent.ACTION_MOVE -> for (k in 0 until e.pointerCount) fingers[e.getPointerId(k)]?.set(e.getX(k) + ox, e.getY(k) + oy)
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP ->
+                    fingers.remove(e.getPointerId(i))?.let { rings.add(Triple(it.x, it.y, android.os.SystemClock.uptimeMillis())) }
+                MotionEvent.ACTION_CANCEL -> {
+                    for (p in fingers.values) rings.add(Triple(p.x, p.y, android.os.SystemClock.uptimeMillis()))
+                    fingers.clear()
+                }
+            }
+            invalidate()
+        }
+
+        fun clear() {
+            fingers.clear()
+            rings.clear()
+            invalidate()
+        }
+
+        override fun onDraw(c: android.graphics.Canvas) {
+            for (p in fingers.values) c.drawCircle(p.x, p.y, radius, fill)
+            val now = android.os.SystemClock.uptimeMillis()
+            val it = rings.iterator()
+            while (it.hasNext()) {
+                val r = it.next()
+                val t = (now - r.third) / 250f
+                if (t >= 1f) { it.remove(); continue }
+                ring.alpha = (200 * (1f - t)).toInt()
+                c.drawCircle(r.first, r.second, radius * (1f + 0.75f * t), ring)
+            }
+            if (rings.isNotEmpty()) postInvalidateOnAnimation()
+        }
+    }
+
     // ---- touch ----
 
     private fun onDisplayTouch(v: View, e: MotionEvent): Boolean {
-        // View-only: touches are swallowed, with a short reminder now and then so it doesn't look broken.
-        if (!st.touch) {
-            if (e.actionMasked == MotionEvent.ACTION_DOWN) {
-                val now = System.currentTimeMillis()
-                if (now - lastTouchHint > 4000L) { lastTouchHint = now; toast("Touch input is off") }
-            }
-            return true
-        }
+        // View-only: touches are swallowed. The "Touch input off" chip at the top says so.
+        if (!st.touch) return true
         val masked = e.actionMasked
         val action = when (masked) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE, MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL,
             MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_POINTER_UP -> masked
             else -> return true
         }
+        if (st.showTaps) taps?.track(e, v)
         // Every finger goes to the display, so multi-touch works.
         val n = e.pointerCount
         val ids = IntArray(n)
@@ -386,7 +443,7 @@ class ViewerActivity : ComponentActivity(), SurfaceHolder.Callback, InputSink {
 
     /** Back never closes the viewer; it is sent to the app on the display, or ignored if turned off. */
     private fun sendBack() {
-        if (!backControls) return
+        if (!backControls || !st.touch) return // with touch input off the app gets no Back either
         val now = android.os.SystemClock.uptimeMillis()
         if (now - lastBack < 200) return // the same gesture can arrive through two paths
         lastBack = now
@@ -400,7 +457,7 @@ class ViewerActivity : ComponentActivity(), SurfaceHolder.Callback, InputSink {
      * to be a back swipe, at which point the display's touch is cancelled and Back is sent.
      */
     override fun dispatchTouchEvent(e: MotionEvent): Boolean {
-        if (!backControls) return super.dispatchTouchEvent(e)
+        if (!backControls || !st.touch) return super.dispatchTouchEvent(e)
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 val w = resources.displayMetrics.widthPixels
@@ -566,7 +623,6 @@ class ViewerActivity : ComponentActivity(), SurfaceHolder.Callback, InputSink {
         val want = !st.touch
         AppSettings.setTouchInput(this, pk, want)
         st.touch = want
-        toast(if (want) "Touch input on" else "Touch input off: the display is view-only")
     }
 
     private fun toggleMute() {

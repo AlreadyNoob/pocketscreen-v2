@@ -35,6 +35,9 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
+import io.github.alreadynoob.pocketscreen.AppSettings
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -77,6 +80,22 @@ fun HomeScreen() {
     var bump by remember { mutableIntStateOf(0) }
     val status by rememberStatus(bump)
     val scope = rememberCoroutineScope()
+    val stats by rememberAppStats(status.rows.map { it.pkg })
+    var stopAsk by remember { mutableStateOf<RunRow?>(null) }
+    stopAsk?.let { r ->
+        AlertDialog(
+            onDismissRequest = { stopAsk = null },
+            title = { Text("Stop ${r.label}?") },
+            text = { Text("This closes the app and removes its hidden display.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    stopAsk = null
+                    scope.launch { withContext(Dispatchers.IO) { Vd.stopAppAndDisplay(ctx, r.pkg) }; bump++ }
+                }) { Text("Stop") }
+            },
+            dismissButton = { TextButton(onClick = { stopAsk = null }) { Text("Cancel") } },
+        )
+    }
     Column(Modifier.fillMaxSize()) {
         CenterAlignedTopAppBar(title = { Text("PocketScreen") })
         LazyColumn(Modifier.fillMaxSize(), contentPadding = androidx.compose.foundation.layout.PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -101,6 +120,14 @@ fun HomeScreen() {
                                     "Display #${r.disp.id} · ${r.disp.w}×${r.disp.h}" + (r.session?.let { " · $it" } ?: ""),
                                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
+                                val sm = stats
+                                if (sm != null) {
+                                    val s = sm[r.pkg]
+                                    Row(Modifier.padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Chip(Vd.memText(s), MaterialTheme.colorScheme.primaryContainer, MaterialTheme.colorScheme.onPrimaryContainer)
+                                        Chip(Vd.cpuText(s), MaterialTheme.colorScheme.primaryContainer, MaterialTheme.colorScheme.onPrimaryContainer)
+                                    }
+                                }
                             }
                         }
                         Spacer(Modifier.height(12.dp))
@@ -118,7 +145,8 @@ fun HomeScreen() {
                                 Text(if (r.muted) "Muted" else "Sound on")
                             }
                             OutlinedButton(onClick = {
-                                scope.launch { withContext(Dispatchers.IO) { Vd.stopAppAndDisplay(ctx, r.pkg) }; bump++ }
+                                if (AppSettings.confirmStop(ctx)) stopAsk = r
+                                else scope.launch { withContext(Dispatchers.IO) { Vd.stopAppAndDisplay(ctx, r.pkg) }; bump++ }
                             }, modifier = Modifier.weight(1f)) {
                                 Icon(Icons.Default.Close, null, Modifier.size(18.dp))
                                 Spacer(Modifier.size(8.dp))
@@ -209,6 +237,24 @@ fun LaunchScreen(pkg: String, onBack: () -> Unit, onLaunched: () -> Unit) {
     var landscape by remember(pkg) { mutableStateOf(Vd.presetOf(ctx, pkg) ?: Apps.list.firstOrNull { it.pkg == pkg }?.landscape ?: false) }
     var busy by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf<String?>(null) }
+    var warn by remember { mutableStateOf<String?>(null) }
+    fun go() {
+        busy = true; message = null
+        scope.launch {
+            val r = withContext(Dispatchers.IO) { Launcher.launch(ctx, pkg, landscape) }
+            busy = false
+            if (r.endsWith("is running")) onLaunched() else message = r
+        }
+    }
+    warn?.let { why ->
+        AlertDialog(
+            onDismissRequest = { warn = null },
+            title = { Text("Launch $label?") },
+            text = { Text("This is $why. Opening it on a hidden display can make the phone's screen, buttons or gestures act strangely, or close PocketScreen. Only go on if you're sure.") },
+            confirmButton = { TextButton(onClick = { warn = null; go() }) { Text("Launch anyway") } },
+            dismissButton = { TextButton(onClick = { warn = null }) { Text("Cancel") } },
+        )
+    }
     Column(Modifier.fillMaxSize()) {
         TopAppBar(title = { Text("Launch") }, navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") } })
         Column(Modifier.padding(horizontal = 20.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
@@ -227,11 +273,10 @@ fun LaunchScreen(pkg: String, onBack: () -> Unit, onLaunched: () -> Unit) {
             Button(
                 enabled = !busy, modifier = Modifier.fillMaxWidth().height(52.dp),
                 onClick = {
-                    busy = true; message = null
+                    // PocketScreen itself, a home screen or a core system app: ask first.
                     scope.launch {
-                        val r = withContext(Dispatchers.IO) { Launcher.launch(ctx, pkg, landscape) }
-                        busy = false
-                        if (r.endsWith("is running")) onLaunched() else message = r
+                        val why = withContext(Dispatchers.IO) { if (Vd.displayOf(pkg) == null) Vd.sensitiveReason(ctx, pkg) else null }
+                        if (why == null) go() else warn = why
                     }
                 },
             ) { Text(if (busy) "Launching…" else "Launch") }
