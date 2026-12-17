@@ -8,6 +8,8 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -31,11 +33,14 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Fullscreen
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
@@ -61,11 +66,11 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import io.github.alreadynoob.pocketscreen.AppSettings
 import io.github.alreadynoob.pocketscreen.Apps
-import io.github.alreadynoob.pocketscreen.Launcher
+import io.github.alreadynoob.pocketscreen.Debug
+import io.github.alreadynoob.pocketscreen.Ui
 import io.github.alreadynoob.pocketscreen.Vd
 import io.github.alreadynoob.pocketscreen.ViewerActivity
 import kotlinx.coroutines.Dispatchers
@@ -75,7 +80,7 @@ import rikka.shizuku.Shizuku
 
 /** An app's icon in a soft rounded square. */
 @Composable
-private fun AppIcon(pkg: String, size: Int = 48) {
+internal fun AppIcon(pkg: String, size: Int = 48) {
     val bmp by rememberAppIcon(pkg)
     val b = bmp
     val shape = RoundedCornerShape((size * 0.3f).dp)
@@ -83,18 +88,17 @@ private fun AppIcon(pkg: String, size: Int = 48) {
     else Box(Modifier.size(size.dp).clip(shape).background(MaterialTheme.colorScheme.surfaceContainerHighest))
 }
 
-@Composable
-private fun StatChips(s: Vd.Stat?) {
-    val cs = MaterialTheme.colorScheme
-    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        Chip(Vd.memText(s), cs.primaryContainer, cs.onPrimaryContainer)
-        Chip(Vd.cpuText(s), cs.primaryContainer, cs.onPrimaryContainer)
-    }
+/** "3:42 AM", or "Nov 11, 3:42 AM" when it wasn't today. */
+private fun stopTime(ctx: android.content.Context, whenMs: Long): String {
+    val time = android.text.format.DateFormat.getTimeFormat(ctx).format(java.util.Date(whenMs))
+    val day = java.text.SimpleDateFormat("yyyyDDD", java.util.Locale.US)
+    if (day.format(java.util.Date(whenMs)) == day.format(java.util.Date())) return time
+    return java.text.SimpleDateFormat("MMM d", java.util.Locale.getDefault()).format(java.util.Date(whenMs)) + ", " + time
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
-fun HomeScreen() {
+fun HomeScreen(onAppSettings: (String, Boolean) -> Unit) {
     val ctx = LocalContext.current.applicationContext
     val act = LocalContext.current
     val cs = MaterialTheme.colorScheme
@@ -102,22 +106,34 @@ fun HomeScreen() {
     val status by rememberStatus(bump)
     val scope = rememberCoroutineScope()
     val stats by rememberAppStats(status.rows.map { it.pkg })
+    val ctl = remember { LaunchCtl(ctx, scope) { bump++ } }
+    LaunchDialogs(ctl)
     var stopAsk by remember { mutableStateOf<RunRow?>(null) }
+    var stopAll by remember { mutableStateOf(false) }
+    fun stopNow(pkg: String) { scope.launch { withContext(Dispatchers.IO) { Debug.write(Vd.stopAppAndDisplay(ctx, pkg)) }; bump++ } }
     stopAsk?.let { r ->
         AlertDialog(
             onDismissRequest = { stopAsk = null },
             title = { Text("Stop ${r.label}?") },
-            text = { Text("This closes the app and removes its hidden display.") },
-            confirmButton = {
-                TextButton(onClick = {
-                    stopAsk = null
-                    scope.launch { withContext(Dispatchers.IO) { Vd.stopAppAndDisplay(ctx, r.pkg) }; bump++ }
-                }) { Text("Stop") }
-            },
+            text = { Text("This closes the app. Anything unsaved in it is lost.") },
+            confirmButton = { TextButton(onClick = { stopAsk = null; stopNow(r.pkg) }) { Text("Stop") } },
             dismissButton = { TextButton(onClick = { stopAsk = null }) { Text("Cancel") } },
         )
     }
+    if (stopAll) AlertDialog(
+        onDismissRequest = { stopAll = false },
+        title = { Text("Stop everything?") },
+        text = { Text("This closes every app on the hidden displays and destroys the displays.") },
+        confirmButton = {
+            TextButton(onClick = {
+                stopAll = false
+                scope.launch { withContext(Dispatchers.IO) { Vd.stopAll(ctx) }; bump++ }
+            }) { Text("Stop all") }
+        },
+        dismissButton = { TextButton(onClick = { stopAll = false }) { Text("Cancel") } },
+    )
     val ready = status.shizukuRunning && status.permitted && status.connected
+    val anything = status.rows.isNotEmpty() || status.empty.isNotEmpty()
     val sub = when {
         !status.loaded -> null
         !ready -> "Not connected"
@@ -125,43 +141,100 @@ fun HomeScreen() {
         status.rows.size == 1 -> "1 app running"
         else -> "${status.rows.size} apps running"
     }
+    val gray = cs.surfaceContainerHighest
+    val onGray = cs.onSurfaceVariant
     LazyColumn(
         Modifier.fillMaxSize(),
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 0.dp, bottom = 24.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        item { Hero("PocketScreen", sub) }
+        item {
+            Hero("PocketScreen", sub, trailing = {
+                if (ready && anything) PillButton("Stop all", { stopAll = true }, icon = Icons.Default.Close, look = Look.Danger)
+            })
+        }
         if (status.loaded && !ready) item {
             ConnectCard(status, onGrant = { Shizuku.requestPermission(100) }, onConnect = { Vd.connect(ctx, force = true); bump++ })
         }
-        if (status.loaded && ready && status.rows.isEmpty() && status.empty.isEmpty()) item {
+        if (status.loaded && ready && !anything && status.crashes.isEmpty() && status.stops.isEmpty()) item {
             Surface(shape = MaterialTheme.shapes.extraLarge, color = cs.surfaceContainerLow, modifier = Modifier.fillMaxWidth()) {
                 Row(Modifier.padding(20.dp), verticalAlignment = Alignment.CenterVertically) {
                     IconTile(Icons.Default.PhoneAndroid, cs.secondaryContainer, cs.onSecondaryContainer, size = 56.dp, radius = 20.dp)
                     Column(Modifier.padding(start = 16.dp)) {
                         Text("Nothing is running", style = MaterialTheme.typography.titleMedium)
-                        Text("Pick an app in the Apps tab to open it on a hidden display.", style = MaterialTheme.typography.bodyMedium, color = cs.onSurfaceVariant)
+                        Text("A hidden display is created when you launch an app. Pick one in the Apps tab.", style = MaterialTheme.typography.bodyMedium, color = cs.onSurfaceVariant)
                     }
                 }
             }
         }
+        // Apps that closed on their own, and apps an auto-stop limit stopped: one tap brings them back.
+        items(status.crashes, key = { "crash${it.pkg}" }) { c ->
+            val mins = ((System.currentTimeMillis() - c.whenMs) / 60000L).coerceAtLeast(0)
+            EndedCard(
+                c.pkg, "Closed unexpectedly · " + (if (mins < 1) "Just now" else "${Vd.fmtMinutes(mins)} ago"), cs.error,
+                if (c.reason.isNotBlank()) listOf("Reason: ${c.reason}") else emptyList(),
+                onRelaunch = { ctl.tap(c.pkg, c.landscape, before = { Vd.clearCrash(ctx, c.pkg) }) },
+                onDismiss = { Vd.clearCrash(ctx, c.pkg); bump++ },
+                modifier = Modifier.animateItem(),
+            )
+        }
+        items(status.stops, key = { "stop${it.pkg}" }) { a ->
+            EndedCard(
+                a.pkg, "Auto-stopped · ${a.kind}", cs.tertiary,
+                listOfNotNull(a.detail.takeIf { it.isNotBlank() }, "Ran for ${Vd.fmtMinutes(a.ranMin)} · Stopped at ${stopTime(ctx, a.whenMs)}"),
+                onRelaunch = { ctl.tap(a.pkg, a.landscape, before = { Vd.clearAutoStop(ctx, a.pkg) }) },
+                onDismiss = { Vd.clearAutoStop(ctx, a.pkg); bump++ },
+                modifier = Modifier.animateItem(),
+            )
+        }
         items(status.rows, key = { it.pkg }) { r ->
+            var menu by remember { mutableStateOf(false) }
             Surface(shape = MaterialTheme.shapes.extraLarge, color = cs.surfaceContainer, modifier = Modifier.fillMaxWidth().animateItem()) {
                 Column(Modifier.padding(20.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         AppIcon(r.pkg, 60)
                         Column(Modifier.weight(1f).padding(start = 16.dp)) {
                             Text(r.label, style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text(
-                                "Display #${r.disp.id} · ${r.disp.w}×${r.disp.h}" + (r.session?.let { " · $it" } ?: ""),
-                                style = MaterialTheme.typography.bodyMedium, color = cs.onSurfaceVariant,
-                            )
+                            Text("Display #${r.disp.id}", style = MaterialTheme.typography.bodyMedium, color = cs.onSurfaceVariant)
+                        }
+                        Box {
+                            IconButton(onClick = { menu = true }) { Icon(Icons.Default.MoreVert, "More") }
+                            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                                DropdownMenuItem(text = { Text("App settings") }, onClick = { menu = false; onAppSettings(r.pkg, r.disp.landscape) })
+                                DropdownMenuItem(
+                                    text = { Text("Stop app") },
+                                    onClick = { menu = false; if (AppSettings.confirmStop(ctx)) stopAsk = r else stopNow(r.pkg) },
+                                )
+                                if (r.shared) DropdownMenuItem(text = { Text("Move to its own display") }, onClick = {
+                                    menu = false
+                                    scope.launch {
+                                        withContext(Dispatchers.IO) {
+                                            val id = Vd.createDisplay(ctx, r.disp.landscape, Vd.appCfg(ctx, r.pkg), Vd.refreshFor(ctx, r.pkg))
+                                            if (id >= 0) Debug.write("Move ${r.pkg} to #$id:\n" + Vd.exec("am display move-stack ${r.taskId} $id"))
+                                            Thread.sleep(600)
+                                        }
+                                        bump++
+                                    }
+                                })
+                            }
                         }
                     }
-                    val sm = stats
-                    if (sm != null) {
-                        Box(Modifier.padding(top = 12.dp)) { StatChips(sm[r.pkg]) }
+                    FlowRow(Modifier.padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Chip(if (r.disp.landscape) "Landscape" else "Portrait", gray, onGray)
+                        Chip("${r.disp.w}×${r.disp.h}", gray, onGray)
+                        if (r.disp.dpi > 0) Chip("${r.disp.dpi} DPI", gray, onGray)
+                        Chip(hzText(r.disp.fps), gray, onGray)
+                        r.session?.let { Chip("Running $it", cs.primaryContainer, cs.onPrimaryContainer) }
+                        r.remaining?.let { Chip(it, cs.primaryContainer, cs.onPrimaryContainer) }
+                        if (r.freeze) Chip("Pauses when screen is off", cs.primaryContainer, cs.onPrimaryContainer)
+                        val sm = stats
+                        if (sm != null) {
+                            val s = sm[r.pkg]
+                            Chip(Vd.memText(s), cs.primaryContainer, cs.onPrimaryContainer)
+                            Chip(Vd.cpuText(s), cs.primaryContainer, cs.onPrimaryContainer)
+                        }
                     }
+                    r.limits?.let { Text(it, Modifier.padding(top = 8.dp), style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant) }
                     Spacer(Modifier.height(16.dp))
                     PillButton("Open viewer", onClick = {
                         act.startActivity(Intent(act, ViewerActivity::class.java)
@@ -171,7 +244,12 @@ fun HomeScreen() {
                     Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                         PillButton(
                             if (r.muted) "Muted" else "Sound on",
-                            onClick = { scope.launch { withContext(Dispatchers.IO) { Vd.setMuted(ctx, r.pkg, !r.muted) }; bump++ } },
+                            onClick = {
+                                scope.launch {
+                                    withContext(Dispatchers.IO) { Debug.write("${if (r.muted) "Unmute" else "Mute"} ${r.label}:\n" + Vd.setMuted(ctx, r.pkg, !r.muted)) }
+                                    bump++
+                                }
+                            },
                             modifier = Modifier.weight(1f),
                             icon = if (r.muted) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
                             look = if (r.muted) Look.Warn else Look.Tonal,
@@ -179,10 +257,7 @@ fun HomeScreen() {
                         )
                         PillButton(
                             "Stop",
-                            onClick = {
-                                if (AppSettings.confirmStop(ctx)) stopAsk = r
-                                else scope.launch { withContext(Dispatchers.IO) { Vd.stopAppAndDisplay(ctx, r.pkg) }; bump++ }
-                            },
+                            onClick = { if (AppSettings.confirmStop(ctx)) stopAsk = r else stopNow(r.pkg) },
                             modifier = Modifier.weight(1f), icon = Icons.Default.Close, look = Look.Danger, shape = groupShape(1, 2),
                         )
                     }
@@ -197,8 +272,14 @@ fun HomeScreen() {
                         IconTile(Icons.Default.PhoneAndroid, cs.secondaryContainer, cs.onSecondaryContainer, size = 60.dp, radius = 18.dp)
                         Column(Modifier.padding(start = 16.dp)) {
                             Text("Empty display", style = MaterialTheme.typography.titleLarge)
-                            Text("Display #${d.id} · ${d.w}×${d.h}", style = MaterialTheme.typography.bodyMedium, color = cs.onSurfaceVariant)
+                            Text("Display #${d.id}", style = MaterialTheme.typography.bodyMedium, color = cs.onSurfaceVariant)
                         }
+                    }
+                    FlowRow(Modifier.padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Chip(if (d.landscape) "Landscape" else "Portrait", gray, onGray)
+                        Chip("${d.w}×${d.h}", gray, onGray)
+                        if (d.dpi > 0) Chip("${d.dpi} DPI", gray, onGray)
+                        Chip(hzText(d.fps), gray, onGray)
                     }
                     Spacer(Modifier.height(16.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -215,6 +296,79 @@ fun HomeScreen() {
                     }
                 }
             }
+        }
+        // Quick launch: apps saved for one-tap launch.
+        if (ready && status.presets.isNotEmpty()) {
+            item { Text("Quick launch", Modifier.padding(start = 8.dp, top = 8.dp), style = MaterialTheme.typography.titleSmall, color = cs.primary) }
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    for ((i, p) in status.presets.withIndex()) {
+                        val (pkg, land) = p
+                        var menu by remember(pkg) { mutableStateOf(false) }
+                        val src = remember(pkg) { MutableInteractionSource() }
+                        val sz = Vd.sizeFor(ctx, land, Vd.appCfg(ctx, pkg))
+                        Surface(
+                            onClick = { ctl.tap(pkg, land) }, interactionSource = src,
+                            shape = groupShape(i, status.presets.size, outer = 28.dp, inner = 6.dp, vertical = true),
+                            color = cs.surfaceContainer,
+                            modifier = Modifier.fillMaxWidth().springPress(src, 0.98f),
+                        ) {
+                            Row(Modifier.padding(start = 16.dp, top = 12.dp, bottom = 12.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                                AppIcon(pkg, 48)
+                                Column(Modifier.weight(1f).padding(horizontal = 14.dp)) {
+                                    Text(Apps.label(ctx, pkg), style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(pkg, style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    FlowRow(Modifier.padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Chip(if (land) "Landscape" else "Portrait", gray, onGray)
+                                        Chip("${sz.first}×${sz.second}", gray, onGray)
+                                        Chip("${sz.third} DPI", gray, onGray)
+                                        Chip(hzText(AppSettings.effectiveRefreshRate(ctx, pkg)), gray, onGray)
+                                    }
+                                }
+                                Box {
+                                    IconButton(onClick = { menu = true }) { Icon(Icons.Default.MoreVert, "More") }
+                                    DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                                        DropdownMenuItem(text = { Text("App settings") }, onClick = { menu = false; onAppSettings(pkg, land) })
+                                        DropdownMenuItem(text = { Text("Remove") }, onClick = { menu = false; Vd.removePreset(ctx, pkg); bump++ })
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** An app that closed on its own, or was stopped by an auto-stop limit, with a button to start it again. */
+@Composable
+private fun EndedCard(
+    pkg: String, headline: String, headColor: Color, lines: List<String>,
+    onRelaunch: () -> Unit, onDismiss: () -> Unit, modifier: Modifier = Modifier,
+) {
+    val cs = MaterialTheme.colorScheme
+    val ctx = LocalContext.current
+    var menu by remember { mutableStateOf(false) }
+    Surface(shape = MaterialTheme.shapes.extraLarge, color = cs.surfaceContainer, modifier = modifier.fillMaxWidth()) {
+        Column(Modifier.padding(20.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                AppIcon(pkg, 56)
+                Column(Modifier.weight(1f).padding(start = 16.dp)) {
+                    Text(Apps.label(ctx, pkg), style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(headline, style = MaterialTheme.typography.bodyMedium, color = headColor)
+                    for (l in lines) Text(l, style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
+                }
+                Box {
+                    IconButton(onClick = { menu = true }) { Icon(Icons.Default.MoreVert, "More") }
+                    DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                        DropdownMenuItem(text = { Text("Relaunch") }, onClick = { menu = false; onRelaunch() })
+                        DropdownMenuItem(text = { Text("Dismiss") }, onClick = { menu = false; onDismiss() })
+                    }
+                }
+            }
+            Spacer(Modifier.height(14.dp))
+            PillButton("Relaunch", onRelaunch, Modifier.fillMaxWidth(), icon = Icons.Default.PlayArrow, look = Look.Tonal)
         }
     }
 }
@@ -290,34 +444,33 @@ fun AppsScreen(onPick: (String) -> Unit) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun LaunchScreen(pkg: String, onBack: () -> Unit, onLaunched: () -> Unit) {
+fun LaunchScreen(pkg: String, onBack: () -> Unit, onLaunched: () -> Unit, onSettings: (Boolean) -> Unit) {
     val ctx = LocalContext.current.applicationContext
     val cs = MaterialTheme.colorScheme
     val scope = rememberCoroutineScope()
     val label = remember(pkg) { Apps.label(ctx, pkg) }
-    var landscape by remember(pkg) { mutableStateOf(Vd.presetOf(ctx, pkg) ?: Apps.list.firstOrNull { it.pkg == pkg }?.landscape ?: false) }
-    var busy by remember { mutableStateOf(false) }
-    var message by remember { mutableStateOf<String?>(null) }
-    var warn by remember { mutableStateOf<String?>(null) }
-    fun go() {
-        busy = true; message = null
-        scope.launch {
-            val r = withContext(Dispatchers.IO) { Launcher.launch(ctx, pkg, landscape) }
-            busy = false
-            if (r.endsWith("is running")) onLaunched() else message = r
-        }
+    val suggested = remember(pkg) { Apps.list.firstOrNull { it.pkg == pkg }?.landscape }
+    var landscape by remember(pkg) { mutableStateOf(Vd.presetOf(ctx, pkg) ?: suggested ?: false) }
+    var cfg by remember(pkg) { mutableStateOf(Vd.appCfg(ctx, pkg)) }
+    var saved by remember(pkg) { mutableStateOf(Vd.presetOf(ctx, pkg) != null) }
+    var sizeOpen by remember { mutableStateOf(false) }
+    val ctl = remember(pkg) { LaunchCtl(ctx, scope) }
+    LaunchDialogs(ctl)
+    if (sizeOpen) SizeDialog(
+        title = label, note = "Size for this app only. Other apps keep the default from Settings.",
+        initial = cfg ?: Vd.sizeCfg(ctx), resetLabel = "Use default size",
+        onSave = { Vd.setAppCfg(ctx, pkg, it); cfg = it; sizeOpen = false },
+        onReset = { Vd.setAppCfg(ctx, pkg, null); cfg = null; sizeOpen = false },
+        onDismiss = { sizeOpen = false },
+    )
+    fun pick(land: Boolean) {
+        landscape = land
+        // An app saved for one-tap launch keeps the orientation picked here.
+        if (saved) Vd.savePreset(ctx, pkg, land)
     }
-    warn?.let { why ->
-        AlertDialog(
-            onDismissRequest = { warn = null },
-            title = { Text("Launch $label?") },
-            text = { Text("This is $why. Opening it on a hidden display can make the phone's screen, buttons or gestures act strangely, or close PocketScreen. Only go on if you're sure.") },
-            confirmButton = { TextButton(onClick = { warn = null; go() }) { Text("Launch anyway") } },
-            dismissButton = { TextButton(onClick = { warn = null }) { Text("Cancel") } },
-        )
-    }
+    val size = Vd.sizeFor(ctx, landscape, cfg)
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(bottom = 24.dp)) {
-        Row(Modifier.padding(top = 8.dp, start = 0.dp)) {
+        Row(Modifier.padding(top = 8.dp)) {
             FilledTonalIconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
         }
         Column(Modifier.fillMaxWidth().padding(top = 24.dp, bottom = 28.dp), horizontalAlignment = Alignment.CenterHorizontally) {
@@ -328,32 +481,48 @@ fun LaunchScreen(pkg: String, onBack: () -> Unit, onLaunched: () -> Unit) {
         Text("Orientation", Modifier.padding(start = 8.dp, bottom = 8.dp), style = MaterialTheme.typography.titleSmall, color = cs.primary)
         Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
             PillButton(
-                "Portrait", onClick = { landscape = false }, modifier = Modifier.weight(1f),
+                if (suggested == false) "Portrait · suggested" else "Portrait", onClick = { pick(false) }, modifier = Modifier.weight(1f),
                 icon = if (!landscape) Icons.Default.Check else null,
                 look = if (!landscape) Look.Filled else Look.Tonal, shape = groupShape(0, 2),
             )
             PillButton(
-                "Landscape", onClick = { landscape = true }, modifier = Modifier.weight(1f),
+                if (suggested == true) "Landscape · suggested" else "Landscape", onClick = { pick(true) }, modifier = Modifier.weight(1f),
                 icon = if (landscape) Icons.Default.Check else null,
                 look = if (landscape) Look.Filled else Look.Tonal, shape = groupShape(1, 2),
             )
         }
-        Spacer(Modifier.height(28.dp))
-        PillButton(
-            if (busy) "Launching…" else "Launch",
-            onClick = {
-                // PocketScreen itself, a home screen or a core system app: ask first.
-                scope.launch {
-                    val why = withContext(Dispatchers.IO) { if (Vd.displayOf(pkg) == null) Vd.sensitiveReason(ctx, pkg) else null }
-                    if (why == null) go() else warn = why
-                }
-            },
-            modifier = Modifier.fillMaxWidth(), icon = Icons.Default.PlayArrow, enabled = !busy, big = true,
-        )
-        message?.let {
-            Surface(shape = MaterialTheme.shapes.large, color = cs.errorContainer, modifier = Modifier.fillMaxWidth().padding(top = 16.dp)) {
-                Text(it, Modifier.padding(16.dp), color = cs.onErrorContainer, style = MaterialTheme.typography.bodyMedium)
+        Spacer(Modifier.height(20.dp))
+        // The display size for this app only; the default from Settings is used unless one is set here.
+        Surface(onClick = { sizeOpen = true }, shape = MaterialTheme.shapes.large, color = cs.surfaceContainer, modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(horizontal = 20.dp, vertical = 14.dp)) {
+                Text(if (cfg != null) "Custom size" else "Default size", style = MaterialTheme.typography.titleMedium)
+                Text("${size.first}×${size.second} · ${size.third} DPI", style = MaterialTheme.typography.bodyMedium, color = cs.onSurfaceVariant)
             }
         }
+        Spacer(Modifier.height(8.dp))
+        Surface(onClick = { onSettings(landscape) }, shape = MaterialTheme.shapes.large, color = cs.surfaceContainer, modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(horizontal = 20.dp, vertical = 14.dp)) {
+                Text("App settings", style = MaterialTheme.typography.titleMedium)
+                Text("Refresh rate, auto-stop, power, sound and viewer options", style = MaterialTheme.typography.bodyMedium, color = cs.onSurfaceVariant)
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        PillButton(
+            if (saved) "Remove from Quick launch" else "Save for one-tap launch",
+            onClick = {
+                if (saved) { Vd.removePreset(ctx, pkg); saved = false }
+                else {
+                    Vd.savePreset(ctx, pkg, landscape); saved = true
+                    Ui.toast(ctx, "Saved with ${if (landscape) "landscape" else "portrait"} and this size")
+                }
+            },
+            modifier = Modifier.fillMaxWidth(), look = Look.Outlined,
+        )
+        Spacer(Modifier.height(24.dp))
+        PillButton(
+            "Confirm and launch",
+            onClick = { ctl.launch(pkg, landscape, onUp = onLaunched) },
+            modifier = Modifier.fillMaxWidth(), icon = Icons.Default.PlayArrow, big = true,
+        )
     }
 }

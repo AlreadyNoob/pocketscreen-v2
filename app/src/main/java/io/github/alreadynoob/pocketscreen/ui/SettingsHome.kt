@@ -6,6 +6,13 @@ import android.content.Intent
 import android.text.format.DateFormat
 import android.widget.Toast
 import androidx.compose.foundation.clickable
+import io.github.alreadynoob.pocketscreen.Updater
+import io.github.alreadynoob.pocketscreen.Macro
+import io.github.alreadynoob.pocketscreen.Freezer
+import io.github.alreadynoob.pocketscreen.Apps
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.material3.FilledTonalIconButton
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
@@ -82,6 +89,8 @@ private fun opLabel(v: Int) = if (v == 0) "Invisible" else "$v%"
 fun SettingsHome(mode: ThemeMode, onOpenAppearance: () -> Unit) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
+    var update by remember { mutableStateOf<Updater.Release?>(null) }
+    update?.let { UpdateDialog(it) { update = null } }
     Column(Modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(bottom = 24.dp)) {
             Hero("Settings")
@@ -103,11 +112,7 @@ fun SettingsHome(mode: ThemeMode, onOpenAppearance: () -> Unit) {
 
             Section("General") {
                 DisplaySizeRow()
-                ChoiceRow(
-                    "Refresh rate", "Applies the next time the app is launched. Android rounds it to a rate your screen can show, so it can't go above the phone's own maximum.",
-                    AppSettings.refreshRate(ctx), { hzLabel(it) },
-                    listOf(0, 30, 60, 90, 120, 144).map { hzLabel(it) to it },
-                ) { AppSettings.setRefreshRate(ctx, it) }
+                RefreshRow(AppSettings.refreshRate(ctx), null) { AppSettings.setRefreshRate(ctx, it) }
                 RowBase("Restore sound", "Give sound back to all muted apps", onClick = {
                     scope.launch {
                         withContext(Dispatchers.IO) { Vd.restoreAllAudio(ctx.applicationContext) }
@@ -154,6 +159,9 @@ fun SettingsHome(mode: ThemeMode, onOpenAppearance: () -> Unit) {
                 ToggleRow("Show taps", "Shows a small circle where you touch the viewer. Also in the viewer's menu.", AppSettings.showTaps(ctx)) {
                     AppSettings.setShowTaps(ctx, it)
                 }
+                ToggleRow("Confirm before launching", "Asks first when an app is started from Quick launch or a Relaunch button.", AppSettings.confirmLaunch(ctx)) {
+                    AppSettings.setConfirmLaunch(ctx, it)
+                }
                 ToggleRow("Confirm before stopping an app", "Asks first when you tap Stop on an app. Turn off to stop it straight away.", AppSettings.confirmStop(ctx)) {
                     AppSettings.setConfirmStop(ctx, it)
                 }
@@ -181,6 +189,21 @@ fun SettingsHome(mode: ThemeMode, onOpenAppearance: () -> Unit) {
                     "Exit button when faded", "How visible the exit full screen button is once it has faded. Used only when it fades when idle.",
                     pcts, AppSettings.exitFadedOpacity(ctx), { opLabel(it) },
                 ) { AppSettings.setExitFadedOpacity(ctx, it) }
+            }
+
+            Section("Updates") {
+                RowBase("Check for updates", "You have ${Updater.currentVersion(ctx)}", onClick = {
+                    Toast.makeText(ctx, "Checking for updates…", Toast.LENGTH_SHORT).show()
+                    scope.launch {
+                        val r = withContext(Dispatchers.IO) { Updater.check(ctx.applicationContext) }
+                        when (r) {
+                            is Updater.Result.Newer -> update = r.release
+                            is Updater.Result.UpToDate -> Toast.makeText(ctx, "You're up to date", Toast.LENGTH_SHORT).show()
+                            is Updater.Result.Failed -> Toast.makeText(ctx, "Couldn't check: ${r.why}", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }) {}
+                ToggleRow("Check automatically", "Looks for a new release on GitHub at most twice a day.", Updater.autoEnabled(ctx)) { Updater.setAutoEnabled(ctx, it) }
             }
 
             Section("Debug") {
@@ -278,14 +301,17 @@ private fun ChoiceRow(
 
 /** An auto-stop limit: Off, a few presets, and a custom value (a number, or a time of day for the clock). */
 @Composable
-private fun LimitRow(title: String, kind: Int, presets: List<Int>, current: Int, min: Int, max: Int, customLabel: String?, onPick: (Int) -> Unit) {
+private fun LimitRow(title: String, kind: Int, presets: List<Int>, current: Int, min: Int, max: Int, customLabel: String?, default: Int? = null, onPick: (Int) -> Unit) {
     val ctx = LocalContext.current
     val opts = ArrayList<Pair<String, Int>>()
-    opts.add("Off" to 0)
+    // A per-app row can follow the value from Settings (-1). When that value is already Off, a separate "Off" would repeat it.
+    if (default != null) opts.add("Default (${limitLabel(ctx, kind, default)})" to -1)
+    if (default == null || default != 0) opts.add("Off" to 0)
     for (c in presets) opts.add(limitLabel(ctx, kind, c) to c)
     // A value typed earlier that isn't one of the presets still shows, so it can be seen and replaced.
     if (current > 0 && current !in presets) opts.add(limitLabel(ctx, kind, current) to current)
-    ChoiceRow(title, null, current, { limitLabel(ctx, kind, it) }, opts, extra = { pick ->
+    val shown = if (default == 0 && current == 0) -1 else current
+    ChoiceRow(title, null, shown, { if (it < 0) "Default (${limitLabel(ctx, kind, default ?: 0)})" else limitLabel(ctx, kind, it) }, opts, extra = { pick ->
         if (kind == CLOCK) {
             TextButton(onClick = {
                 val base = if (current > 0) current - 1 else 7 * 60
@@ -304,6 +330,44 @@ private fun LimitRow(title: String, kind: Int, presets: List<Int>, current: Int,
             TextButton(onClick = { if (ok) pick(n!!) }, enabled = ok) { Text("Set") }
         }
     }, onPick = onPick)
+}
+
+/** The display refresh rate: Auto, a preset or a custom number. A per-app row ([default] set) can follow Settings. */
+@Composable
+private fun RefreshRow(current: Int, default: Int?, onPick: (Int) -> Unit) {
+    val presets = listOf(30, 60, 90, 120, 144)
+    val opts = ArrayList<Pair<String, Int>>()
+    if (default != null) opts.add("Default (${hzLabel(default)})" to -1)
+    opts.add(hzLabel(0) to 0)
+    for (v in presets) opts.add(hzLabel(v) to v)
+    if (current > 0 && current !in presets) opts.add(hzLabel(current) to current)
+    ChoiceRow(
+        "Refresh rate",
+        "Applies the next time the app is launched. Android rounds it to a rate your screen can show, so it can't go above the phone's own maximum.",
+        current, { if (it < 0) "Default (${hzLabel(default ?: 0)})" else hzLabel(it) }, opts,
+        extra = { pick ->
+            var text by remember { mutableStateOf("") }
+            val n = text.toIntOrNull()
+            val ok = n != null && n in 1..AppSettings.MAX_HZ
+            OutlinedTextField(
+                value = text, onValueChange = { t -> if (t.length <= 3 && t.all { it.isDigit() }) text = t },
+                label = { Text("Custom rate (Hz, 1–${AppSettings.MAX_HZ})") }, singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
+            )
+            TextButton(onClick = { if (ok) pick(n!!) }, enabled = ok) { Text("Set") }
+        },
+        onPick = onPick,
+    )
+}
+
+/** An on/off option that can also follow the switch in Settings: -1 = same as Settings, 0 = off, 1 = on. */
+@Composable
+private fun TriRow(title: String, sub: String, current: Int, defaultOn: Boolean, onChange: (Int) -> Unit) {
+    val opposite = if (defaultOn) 0 else 1
+    fun label(v: Int) = if (v < 0) "Same as Settings (${if (defaultOn) "On" else "Off"})" else if (v == 1) "On" else "Off"
+    // An explicit choice equal to the default is the same thing as following it.
+    ChoiceRow(title, sub, if (current == opposite) opposite else -1, { label(it) }, listOf(-1, opposite).map { label(it) to it }, onPick = onChange)
 }
 
 @Composable
@@ -338,10 +402,6 @@ private fun DisplaySizeRow() {
         Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
     }
     if (open) {
-        var match by remember { mutableStateOf(cfg.matchRatio) }
-        var w by remember { mutableStateOf(cfg.width.toString()) }
-        var h by remember { mutableStateOf(cfg.customH.toString()) }
-        var dpi by remember { mutableStateOf(cfg.dpi.toString()) }
         fun save(c: Vd.SizeCfg) {
             Vd.saveSizeCfg(ctx, c)
             cfg = c
@@ -349,47 +409,108 @@ private fun DisplaySizeRow() {
             val n = Vd.sizeFor(ctx, false, c)
             Toast.makeText(ctx, "New displays: ${n.first}x${n.second}", Toast.LENGTH_SHORT).show()
         }
-        @Composable
-        fun field(text: String, label: String, set: (String) -> Unit) = OutlinedTextField(
-            value = text, onValueChange = { t -> if (t.length <= 4 && t.all { it.isDigit() }) set(t) },
-            label = { Text(label) }, singleLine = true,
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-            modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+        SizeDialog(
+            "Display size", "Default for new displays. Existing displays keep their size. An app can use its own size instead.", cfg, "Reset",
+            onSave = { save(it) }, onReset = { save(Vd.SizeCfg(true, Vd.DEF_WIDTH, 1600, Vd.DEF_DPI)) }, onDismiss = { open = false },
         )
-        AlertDialog(
-            onDismissRequest = { open = false },
-            title = { Text("Display size") },
-            text = {
-                Column(Modifier.verticalScroll(rememberScrollState())) {
-                    Text(
-                        "Default for new displays. Existing displays keep their size. An app can use its own size instead.",
-                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Row(Modifier.fillMaxWidth().clickable { match = !match }.padding(top = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text("Match my phone's screen shape", Modifier.weight(1f))
-                        Switch(checked = match, onCheckedChange = null)
-                    }
-                    field(w, "Width (px, 240–2160)") { w = it }
-                    if (!match) field(h, "Height (px, 240–3840)") { h = it }
-                    field(dpi, "DPI (120–640)") { dpi = it }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    save(Vd.SizeCfg(
-                        match,
-                        (w.toIntOrNull() ?: cfg.width).coerceIn(240, 2160),
-                        (h.toIntOrNull() ?: cfg.customH).coerceIn(240, 3840),
-                        (dpi.toIntOrNull() ?: cfg.dpi).coerceIn(120, 640),
-                    ))
-                }) { Text("Save") }
-            },
-            dismissButton = {
-                Row {
-                    TextButton(onClick = { save(Vd.SizeCfg(true, Vd.DEF_WIDTH, 1600, Vd.DEF_DPI)) }) { Text("Reset") }
-                    TextButton(onClick = { open = false }) { Text("Cancel") }
-                }
-            },
-        )
+    }
+}
+
+/** Everything that is set for one app. Reached from the app's menu or from its Launch screen. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun AppSettingsScreen(pkg: String, landscape: Boolean, onBack: () -> Unit) {
+    val ctx = LocalContext.current
+    val app = ctx.applicationContext
+    val label = remember(pkg) { Apps.label(ctx, pkg) }
+    var cfg by remember(pkg) { mutableStateOf(Vd.appCfg(ctx, pkg)) }
+    val isPreset = remember(pkg) { Vd.presetOf(ctx, pkg) != null }
+    var land by remember(pkg) { mutableStateOf(Vd.presetOf(ctx, pkg) ?: landscape) }
+    var sizeOpen by remember { mutableStateOf(false) }
+    val sz = Vd.sizeFor(ctx, land, cfg)
+    if (sizeOpen) SizeDialog(
+        label, "Size for this app only. Applies the next time it launches.", cfg ?: Vd.sizeCfg(ctx), "Use default size",
+        onSave = { Vd.setAppCfg(ctx, pkg, it); cfg = it; sizeOpen = false },
+        onReset = { Vd.setAppCfg(ctx, pkg, null); cfg = null; sizeOpen = false },
+        onDismiss = { sizeOpen = false },
+    )
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(bottom = 24.dp)) {
+        Row(Modifier.padding(top = 8.dp)) {
+            FilledTonalIconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
+        }
+        Row(Modifier.padding(start = 8.dp, top = 16.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            AppIcon(pkg, 56)
+            Column(Modifier.padding(start = 16.dp)) {
+                Text(label, style = MaterialTheme.typography.headlineMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(pkg, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+
+        Section("Display", "Applies the next time the app is launched.") {
+            if (isPreset) ChoiceRow(
+                "Orientation", null, if (land) 1 else 0, { if (it == 1) "Landscape" else "Portrait" }, listOf("Portrait" to 0, "Landscape" to 1),
+            ) { land = it == 1; Vd.savePreset(ctx, pkg, land) }
+            RowBase("Display size", "${if (land) "Landscape" else "Portrait"} · ${sz.first}x${sz.second} · ${sz.third} DPI", onClick = { sizeOpen = true }) {
+                Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            RefreshRow(AppSettings.appRefreshRate(ctx, pkg), AppSettings.refreshRate(ctx)) { AppSettings.setAppRefreshRate(ctx, pkg, it) }
+        }
+
+        Section("Auto-stop", "Each one can follow the default from Settings, be off, or have its own value for this app.") {
+            LimitRow("Stop at low battery", BATTERY, listOf(10, 15, 20, 30, 50), AppSettings.appBattery(ctx, pkg), 1, 99, "Custom battery level (%, 1–99)", AppSettings.autoStopBattery(ctx)) {
+                AppSettings.setAppBattery(ctx, pkg, it)
+            }
+            LimitRow("Stop when overheating", TEMP, listOf(40, 42, 45, 48, 50), AppSettings.appTemp(ctx, pkg), 30, 60, "Custom temperature (°C, 30–60)", AppSettings.autoStopTemp(ctx)) {
+                AppSettings.setAppTemp(ctx, pkg, it)
+            }
+            LimitRow("Stop after running", MINUTES, listOf(15, 30, 60, 120, 240), AppSettings.appMinutes(ctx, pkg), 1, 1440, "Custom time (minutes, 1–1440)", AppSettings.autoStopMinutes(ctx)) {
+                AppSettings.setAppMinutes(ctx, pkg, it)
+            }
+            LimitRow("Stop at time", CLOCK, listOf(6, 7, 8, 9, 10).map { it * 60 + 1 }, AppSettings.appAt(ctx, pkg), 0, 0, null, AppSettings.autoStopAt(ctx)) {
+                AppSettings.setAppAt(ctx, pkg, it)
+                Vd.refreshDeadlines(app)
+            }
+        }
+
+        val freezeNote = remember(pkg) { Freezer.status(ctx, pkg) }
+        Section("Power") {
+            ToggleRow(
+                "Pause when the screen is off",
+                "Stops the app like switching away from it while the screen is off, and brings it back when the screen is on." +
+                    if (freezeNote.isEmpty()) "" else "\nLast time: $freezeNote",
+                AppSettings.freezeWhenOff(ctx, pkg),
+            ) {
+                AppSettings.setFreezeWhenOff(ctx, pkg, it)
+                if (!it) Thread { Freezer.forget(app, pkg) }.start()
+            }
+        }
+
+        Section("Sound") {
+            ToggleRow(
+                "Allow audio focus while muted",
+                "Muted apps are normally refused audio focus. Allow it if the app misbehaves; it stays silent but may pause other apps' audio.",
+                AppSettings.audioFocus(ctx, pkg),
+            ) {
+                AppSettings.setAudioFocus(ctx, pkg, it)
+                // Apply now if the app is muted and running; otherwise it applies at the next launch.
+                Thread { if (Vd.isMuted(app, pkg) && Vd.liveSessionPkgs(app).contains(pkg)) Vd.setMuted(app, pkg, true) }.start()
+            }
+        }
+
+        Section("Viewer", "Take effect the next time you open the viewer.") {
+            ToggleRow("Open in full screen", "The display fills the screen; a floating bubble opens the controls.", AppSettings.fullscreen(ctx, pkg)) { AppSettings.setFullscreen(ctx, pkg, it) }
+            ToggleRow("Touch input", "Off makes the viewer view-only: touches on the display are ignored. The keyboard still works.", AppSettings.touchInput(ctx, pkg)) { AppSettings.setTouchInput(ctx, pkg, it) }
+            ToggleRow("Macro", "Shows the macro button in the viewer. Turning it off also stops this app's running macro.", AppSettings.macroEnabled(ctx, pkg)) { on ->
+                AppSettings.setMacroEnabled(ctx, pkg, on)
+                if (!on) Thread {
+                    try {
+                        Vd.refreshInfo()
+                        Vd.displays.toList().filter { d -> Vd.tasks(d.id).any { it.second == pkg } }.forEach { Macro.stop(it.id) }
+                    } catch (_: Throwable) {}
+                }.start()
+            }
+            TriRow("Suppress keyboard requests", "Keyboard only opens from the keyboard icon.", AppSettings.appSuppressKeyboard(ctx, pkg), AppSettings.suppressKeyboard(ctx)) { AppSettings.setAppSuppressKeyboard(ctx, pkg, it) }
+            TriRow("Back gesture controls the app", "Back inside the viewer goes back inside the app.", AppSettings.appBackGesture(ctx, pkg), AppSettings.backGesture(ctx)) { AppSettings.setAppBackGesture(ctx, pkg, it) }
+        }
     }
 }

@@ -14,7 +14,10 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
 /** One app running on a hidden display. */
-data class RunRow(val pkg: String, val label: String, val disp: Vd.Disp, val muted: Boolean, val session: String?)
+data class RunRow(
+    val pkg: String, val label: String, val disp: Vd.Disp, val muted: Boolean, val session: String?,
+    val taskId: Int = 0, val remaining: String? = null, val limits: String? = null, val freeze: Boolean = false, val shared: Boolean = false,
+)
 
 /** What the Home screen shows: the state of Shizuku and the service, and what is running. */
 data class Status(
@@ -23,6 +26,11 @@ data class Status(
     val connected: Boolean = false,
     val rows: List<RunRow> = emptyList(),
     val empty: List<Vd.Disp> = emptyList(),
+    /** Apps that closed on their own or were auto-stopped, with a Relaunch button. */
+    val crashes: List<Vd.Crash> = emptyList(),
+    val stops: List<Vd.AutoStop> = emptyList(),
+    /** Quick launch: app and its orientation. */
+    val presets: List<Pair<String, Boolean>> = emptyList(),
     val loaded: Boolean = false,
 )
 
@@ -41,10 +49,14 @@ private fun read(ctx: Context): Status {
     if (connected) {
         Vd.refreshInfo()
         rows = Vd.displays.flatMap { d ->
-            Vd.tasks(d.id).map { (_, pkg) ->
-                RunRow(pkg, Apps.label(ctx, pkg), d, Vd.isMuted(ctx, pkg), Vd.sessionText(ctx, pkg))
+            Vd.tasks(d.id).map { (taskId, pkg) ->
+                RunRow(
+                    pkg, Apps.label(ctx, pkg), d, Vd.isMuted(ctx, pkg), Vd.sessionText(ctx, pkg),
+                    taskId, Vd.remainingText(ctx, pkg), Vd.limitsText(ctx, pkg), AppSettings.freezeWhenOff(ctx, pkg),
+                )
             }
         }
+        rows = rows.map { r -> r.copy(shared = rows.count { it.disp.id == r.disp.id } > 1) }
         // A display that has had nothing on it for a while is removed, so an app that was killed doesn't leave one behind.
         val now = System.currentTimeMillis()
         for (d in Vd.displays.toList()) {
@@ -60,7 +72,10 @@ private fun read(ctx: Context): Status {
         emptySince.keys.retainAll(ids)
         empty = Vd.displays.filter { d -> rows.none { it.disp.id == d.id } }
     }
-    return Status(running, permitted, connected, rows, empty, loaded = true)
+    val crashes = try { Vd.crashes(ctx).filter { c -> rows.none { it.pkg == c.pkg } }.sortedByDescending { it.whenMs } } catch (_: Throwable) { emptyList() }
+    val stops = try { Vd.autoStops(ctx).filter { a -> rows.none { it.pkg == a.pkg } }.sortedByDescending { it.whenMs } } catch (_: Throwable) { emptyList() }
+    val presets = try { Vd.presets(ctx) } catch (_: Throwable) { emptyList() }
+    return Status(running, permitted, connected, rows, empty, crashes, stops, presets, loaded = true)
 }
 
 /** Polls the state every couple of seconds. Change [bump] to refresh right away, for example after a tap. */

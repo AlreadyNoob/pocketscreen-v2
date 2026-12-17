@@ -39,7 +39,13 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalContext
+import io.github.alreadynoob.pocketscreen.Updater
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -76,6 +82,11 @@ fun App(mode: ThemeMode, onMode: (ThemeMode) -> Unit) {
     val entry by nav.currentBackStackEntryAsState()
     val route = entry?.destination?.route
     val onTab = Tab.entries.any { it.route == route }
+    // A newer release is announced once, a moment after start (Settings can turn the check off).
+    val appCtx = LocalContext.current.applicationContext
+    var update by remember { mutableStateOf<Updater.Release?>(null) }
+    LaunchedEffect(Unit) { Updater.autoCheck(appCtx) { update = it } }
+    update?.let { UpdateDialog(it) { update = null } }
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         bottomBar = {
@@ -106,12 +117,16 @@ fun App(mode: ThemeMode, onMode: (ThemeMode) -> Unit) {
             popEnterTransition = { slideInHorizontally(spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMediumLow)) { -it / 8 } + fadeIn(tween(120)) },
             popExitTransition = { slideOutHorizontally(tween(200, easing = Accelerate)) { it / 3 } + fadeOut(tween(120)) },
         ) {
-            composable(Tab.Home.route) { HomeScreen() }
+            composable(Tab.Home.route) { HomeScreen(onAppSettings = { p, l -> nav.navigate("appsettings/$p/$l") }) }
             composable(Tab.Apps.route) { AppsScreen(onPick = { nav.navigate("launch/$it") }) }
             composable("launch/{pkg}") { e ->
-                LaunchScreen(e.arguments?.getString("pkg") ?: "", onBack = { nav.popBackStack() }, onLaunched = {
+                val pk = e.arguments?.getString("pkg") ?: ""
+                LaunchScreen(pk, onBack = { nav.popBackStack() }, onLaunched = {
                     nav.navigate(Tab.Home.route) { popUpTo(nav.graph.findStartDestination().id) { saveState = true }; launchSingleTop = true; restoreState = true }
-                })
+                }, onSettings = { l -> nav.navigate("appsettings/$pk/$l") })
+            }
+            composable("appsettings/{pkg}/{land}") { e ->
+                AppSettingsScreen(e.arguments?.getString("pkg") ?: "", e.arguments?.getString("land") == "true", onBack = { nav.popBackStack() })
             }
             composable(Tab.Settings.route) { SettingsHome(mode, onOpenAppearance = { nav.navigate(APPEARANCE) }) }
             composable(APPEARANCE) { AppearanceScreen(mode, onMode, onBack = { nav.popBackStack() }) }
